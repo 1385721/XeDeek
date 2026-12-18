@@ -8,6 +8,8 @@ Relative path order: `XEDEEK_MODELS_DIR` → `daemon.json.models_dir` → `$XDG_
 
 ## Daemon & HTTP API
 
+`xedeek status` shows progress during a load or drain. Each shutdown request has a three-second deadline. After the request returns, the supervisor allows up to ten seconds for the process to exit. A timeout during graceful shutdown triggers one forced attempt with the same limits. A new model can load only after the supervisor confirms the previous runner has exited.
+
 ```bash
 xedeek daemon install --host 127.0.0.1 --port 8080 --install-bin --enable-linger
 xedeek daemon logs -f | status | ls | use <name> [--no-spec --max-ctx 65536 --save] | unload
