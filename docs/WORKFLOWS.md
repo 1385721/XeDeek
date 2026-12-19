@@ -57,14 +57,24 @@ cargo test --release -p xedeek-engine --lib mtp_streams -- --ignored
 cargo test --release -p xedeek-engine --lib mtp_resumes -- --ignored
 cargo test --release -p xedeek-engine --lib target_verify::tests -- --ignored --test-threads=1
 cargo test --release -p xedeek-engine --lib moving_an_active_expert -- --ignored
+cargo test --release -p xedeek-engine --lib waterfilled_layers -- --ignored
 cargo test --release -p xedeek-engine --test mtp_live qwen4_mtp_fixed_layout_parity -- --ignored --nocapture
 cargo test --release -p xedeek-engine --test mtp_live qwen4_mtp_live_parity_and_acceptance -- --ignored --nocapture
 cargo test --release -p xedeek-engine --test mtp_live qwen4_mtp_ab_k1_k2_k3_bilingual -- --ignored --nocapture
+cargo test --release -p xedeek-engine --test mtp_live qwen4_cached_greedy -- --ignored --nocapture
 ```
 
 The library checks cover Q8 scores, first-token sampling, draft KV exhaustion, partial acceptance and QSA boundaries. The swap check moves a selected expert from VRAM to host memory and back. It compares every FP32 logit after each move.
 
 The fixed test pins 237 experts per layer and disables EPLB. The default-placement test interleaves greedy and MTP requests with EPLB enabled. Both retain the original four ID sequences and two tokenizer-generated prompts. Each checks every ID and length, then repeats ordinary greedy in reverse order. The bilingual test exercises K=1, 2, 3 and adaptive K under EPLB across five English, Rust and Chinese prompts. A first difference fails the test.
+
+The prefix test uses an isolated temporary directory for the NVMe store. It checks every logit for a partial L1 hit, verifies exact L2 and L1 hits with drafting resumed, then reloads the runner. The first 600 tokens are saved without any prefix hints. A 674-token follow-up must reuse the automatic 512-token snapshot even when the longer 600-token match exists.
+
+For an external draft, also place the Qwen4 DFlash2 weights in `qwen4-35b-a3b-dflash2` under the same model root. This test compares output with disk caching off and on for the same 520-token prompt. A snapshot at 512 would shorten the 64-row auxiliary tail to eight rows.
+
+```sh
+cargo test --release -p xedeek-engine --test dflash2_live qwen4_dflash2 -- --ignored
+```
 
 Use the paired kernel pack and enough system RAM for the default in-memory expert plan. The mixed Qwen4 path runs W3 gate/up and W4 down on the GPU across both host and device slots. A stale pack fails at load time. Disk-backed expert banks and CPU-only layers retain CPU offload, and these placement checks do not establish parity for that configuration.
 

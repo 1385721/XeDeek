@@ -4,10 +4,10 @@
 use crate::policy::{eplb::EplbRounds, SwapDecision};
 use xedeek_l0::{DeviceBuffer, Event, EventPool, GdnKernels, PinnedHostBuffer};
 
-use crate::causal_target::{capture_aux_slice, ExpertQuant};
+use crate::causal_target::capture_aux_slice;
 use crate::dflash2::runner::DFlash2Runner;
 use crate::flash_next::decode::moe::{run_single_moe_step, SingleMoeRoutes};
-use crate::flash_next::decode::{run_batched_moe_step, BatchMoeStepOpts};
+use crate::flash_next::decode::run_target_moe;
 use crate::flash_next::kernels::qsa_indexer_prep_qk;
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
 use crate::flash_next::model_types::{BatchDecodeScratch, LoadedModel};
@@ -17,7 +17,7 @@ pub(crate) use crate::flash_next::moe_packs::{
     DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF,
     DEV_HOT_META_SIZE_BYTES, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
 };
-use crate::flash_next::prep::budget::MAX_VERIFY_M;
+use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
 use crate::flash_next::runtime_ops::ensure_kv_backing_for_range;
 use crate::flash_next::runtime_ple_lm::{run_target_lm_head, TargetReadout};
 use crate::EngineError;
@@ -130,8 +130,6 @@ impl GdnVerifyMode {
         }
     }
 }
-
-pub(crate) const MAX_FUSED_VERIFY_M: usize = 4;
 
 /// Returns whether `m` is eligible for `M=1..4` fused verify epilogues (`attn_hc`, `ab_conv1d`, `shared_gu`, `shared_dn`).
 #[must_use]
@@ -631,28 +629,17 @@ impl VerifyWorkspace {
             };
             return run_single_moe_step(model, layer, routes);
         }
-        let top_k = model.config.num_experts_per_tok;
-        let opts = BatchMoeStepOpts {
-            layer,
-            m,
-            allow_fused_verify: true,
-            fuse_hc_inject: model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4,
-            record_metrics: replay_row.is_some(),
-        };
-        let routes = &mut self.last_verify_routes;
-        run_batched_moe_step(
+        let routes = replay_row.map(|row| {
+            let start = layer * MAX_VERIFY_M + row;
+            &mut self.last_verify_routes[start..start + m]
+        });
+        run_target_moe(
             model,
             &mut gpu.batch_moe,
-            opts,
+            layer,
+            m,
             &mut self.promo_ev_pending,
-            |t, row_ids, residency| {
-                if let Some(row) = replay_row {
-                    routes[layer * MAX_VERIFY_M + row + t].capture(row_ids);
-                } else {
-                    residency.record_prefill_token(layer as u32, row_ids, top_k)?;
-                }
-                Ok(())
-            },
+            routes,
         )
     }
 

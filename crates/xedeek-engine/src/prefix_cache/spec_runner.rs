@@ -7,7 +7,7 @@ use std::time::Instant;
 use xedeek_runtime::api::{PromptCachePlan, StopTokens};
 use xedeek_runtime::sampler::SamplingParams;
 
-use super::{build_checkpoints, CacheLookupOutcome, PrefixCacheManager};
+use super::{CacheLookupOutcome, PrefixCacheManager};
 use crate::dflash2::DFlash2Runner;
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::prefill::prefill_tokens;
@@ -39,7 +39,13 @@ fn prefill_checkpoints(
 ) -> Result<usize, EngineError> {
     let mut off = restored_len;
     if model.active_multimodal.is_none() {
-        for cp in build_checkpoints(prompt_ids.len(), restored_len, prior_lcp, cache_plan) {
+        for cp in model.prefill_plan.checkpoints(
+            prompt_ids.len(),
+            restored_len,
+            prior_lcp,
+            cache_plan,
+            allow_nvme,
+        ) {
             prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
             cache.save_checkpoint(model, &prompt_ids[..cp], None, None, allow_nvme)?;
             off = cp;
@@ -150,9 +156,8 @@ where
                 Some((dflash2, &mut spec.vws)),
             )?,
             SpeculativeBackend::Qwen4Mtp(mtp, _) => {
-                // `need_logits = true` ensures at least the final prompt token runs so Target
-                // produces fresh `target_hc_hidden` for the first MTP draft step.
-                let o = cache.lookup_and_restore(model, prompt_ids, true, None)?;
+                // An exact greedy hit has no pending HC. The first target-only step supplies it.
+                let o = cache.lookup_and_restore(model, prompt_ids, !pure_greedy, None)?;
                 mtp.reset_context(o.cached_tokens);
                 o
             }
