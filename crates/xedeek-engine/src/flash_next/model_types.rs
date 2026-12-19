@@ -124,6 +124,23 @@ impl LayerDeviceWeights {
     }
 }
 
+pub(crate) enum RoutedExperts {
+    Hybrid(HostLayerColdExperts),
+    Direct {
+        hot: HotExpertSlices,
+        cold: PinnedHostBuffer,
+    },
+}
+
+impl RoutedExperts {
+    pub(crate) const fn host(&self) -> Option<&HostLayerColdExperts> {
+        match self {
+            Self::Hybrid(host) => Some(host),
+            Self::Direct { .. } => None,
+        }
+    }
+}
+
 enum ColdExpertStorage {
     Heap {
         gu_qw: Vec<u32>,
@@ -919,7 +936,7 @@ pub struct LoadedModel {
     pub(crate) mean_hc_weights: DevSlice,
     pub(crate) final_dhc: DynamicHcDeviceWeights,
     pub(crate) layers: Arc<[LayerDeviceWeights]>,
-    pub(crate) host_layers: Vec<HostLayerColdExperts>,
+    pub(crate) expert_banks: Vec<RoutedExperts>,
     pub(crate) residency: ExpertResidencyTracker,
     pub(crate) d_slot_table: DeviceBuffer,
     pub(crate) h_slot_table: Vec<i16>,
@@ -991,6 +1008,12 @@ pub struct LoadedModel {
 const HOT_ORDER_CHECKPOINT_ROUTES: u64 = 4096;
 
 impl LoadedModel {
+    pub(crate) fn has_indirect_experts(&self) -> bool {
+        self.expert_banks
+            .iter()
+            .any(|bank| matches!(bank, RoutedExperts::Direct { .. }))
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn cold_moe_spec(&self) -> ColdMoeSpec {

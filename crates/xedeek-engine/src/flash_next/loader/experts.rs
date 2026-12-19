@@ -6,9 +6,10 @@ use xedeek_hf::PackedExpertBank;
 use xedeek_l0::{DeviceArena, Event, EventPool, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::causal_target::{split_expert_bank, ExpertByteLens};
-use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel};
+use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel, RoutedExperts};
 use crate::flash_next::moe_exec::{
-    stage_and_copy_expert_swap, ExpertSwapBuffers, ExpertSwapPayload,
+    stage_and_copy_expert_swap, ExpertSwapBuffers, ExpertSwapPayload, HotExpertSlices,
+    INDIRECT_SLOT,
 };
 pub(crate) use crate::flash_next::prep::hot_order::{
     seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
@@ -31,6 +32,42 @@ pub(super) fn cold_experts_from_banks(
         None => HostLayerColdExperts::from_heap(gq, gs, gn, dq, ds, dn),
     };
     Ok((cold, ggs, dgs))
+}
+
+/// The address table is immutable. Promotions exchange the contents of two physical slots.
+pub(super) fn map_cold_slots(
+    ctx: &L0Context,
+    src: &HostLayerColdExperts,
+    row: &mut [i16],
+    hot: HotExpertSlices,
+    lens: ExpertByteLens,
+    hot_slots: usize,
+) -> Result<(PinnedHostBuffer, Vec<u64>), EngineError> {
+    let n = row.len();
+    let mut host = PinnedHostBuffer::alloc_aligned(ctx, (n - hot_slots) * lens.total_bytes())?;
+    let mut planes = vec![0u64; 4 * n];
+    let mut next = hot_slots;
+    let sizes = lens.as_bytes_array();
+    for (eid, slot) in row.iter_mut().enumerate() {
+        if *slot >= 0 {
+            let i = *slot as usize;
+            for (k, bytes) in sizes.into_iter().enumerate() {
+                planes[k * n + i] = hot.as_swap_array()[k].addr + (i * bytes) as u64;
+            }
+        } else {
+            let mut offset = (next - hot_slots) * lens.total_bytes();
+            for (k, bytes) in src.view_raw_bytes(eid, lens)?.into_iter().enumerate() {
+                planes[k * n + next] =
+                    crate::flash_next::runtime_ops::pinned_addr(&host) + offset as u64;
+                host.as_bytes_mut()[offset..offset + bytes.len()].copy_from_slice(bytes);
+                offset += bytes.len();
+            }
+            *slot = next as i16;
+            next += 1;
+        }
+        *slot += INDIRECT_SLOT;
+    }
+    Ok((host, planes))
 }
 
 /// Double-buffered pinned staging + sync events for async per-layer hot expert H2D upload.
@@ -111,18 +148,31 @@ pub(crate) fn execute_expert_swap(
     }
     let swap = model.residency.prepare_swap(dec)?;
     let (l, eid) = (dec.layer_idx as usize, dec.promote_expert as usize);
-    let hot = model.layers[l].hot_slices();
-    let raws = model.host_layers[l].view_raw_bytes(eid, model.expert_lens)?;
-    let gu_gs = (hot.gu_gs.addr != 0).then(|| {
-        let s = &model.layer_experts_gu_gs[l][2 * eid..2 * eid + 2];
-        [s[0], s[1]]
-    });
-    let dn_gs = (hot.dn_gs.addr != 0).then(|| {
-        model.layer_experts_dn_gs[l]
-            .get(eid)
-            .copied()
-            .unwrap_or(0.0)
-    });
+    let (hot, payload) = match &mut model.expert_banks[l] {
+        RoutedExperts::Hybrid(cpu) => {
+            let hot = model.layers[l].hot_slices();
+            let raws = cpu.view_raw_bytes(eid, model.expert_lens)?;
+            let gu_gs = (hot.gu_gs.addr != 0).then(|| {
+                let s = &model.layer_experts_gu_gs[l][2 * eid..2 * eid + 2];
+                [s[0], s[1]]
+            });
+            let dn_gs = (hot.dn_gs.addr != 0).then(|| {
+                model.layer_experts_dn_gs[l]
+                    .get(eid)
+                    .copied()
+                    .unwrap_or(0.0)
+            });
+            (hot, ExpertSwapPayload::Packed { raws, gu_gs, dn_gs })
+        }
+        RoutedExperts::Direct { hot, cold } => (
+            *hot,
+            ExpertSwapPayload::Exchange {
+                cold,
+                hot_slots: model.layer_hot_caps[l] as usize,
+                lens: model.expert_lens,
+            },
+        ),
+    };
     let list = if mode == ExpertSwapMode::VerifyCopy {
         model.runtime.copy()?
     } else {
@@ -131,7 +181,7 @@ pub(crate) fn execute_expert_swap(
     stage_and_copy_expert_swap(
         &swap,
         hot,
-        ExpertSwapPayload { raws, gu_gs, dn_gs },
+        payload,
         &mut ExpertSwapBuffers {
             weight_arena: &mut model.weight_arena,
             list,
@@ -184,4 +234,137 @@ pub(crate) fn apply_prompt_hot_fill(
         model.ev_promo.wait()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flash_next::moe_packs::RoutedPack;
+    use crate::{
+        forward_single_token, load_flash_next_model, prefill_tokens, reset_states,
+        FlashNextLoadOptions,
+    };
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn waterfilled_layers_preserve_prefill_logits() -> Result<(), EngineError> {
+        let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"))
+            .join("qwen4-35b-a3b");
+        let cache = tempfile::tempdir().unwrap();
+        let opts = FlashNextLoadOptions {
+            hot_experts_per_layer: Some(237),
+            enable_eplb: false,
+            kv_cache_dir: Some(cache.path().to_owned()),
+            ..FlashNextLoadOptions::default()
+        };
+        let prompt: [i32; 512] = std::array::from_fn(|i| 100 + i as i32);
+        let prefill = |model: &mut LoadedModel| -> Result<Vec<u32>, EngineError> {
+            let (_, logits) = prefill_tokens(model, &prompt, 0, true, true)?;
+            let logits = logits.unwrap();
+            assert_eq!(logits.len(), model.config.active_lm_head_vocab as usize);
+            Ok(logits.into_iter().map(f32::to_bits).collect())
+        };
+        let mut model = load_flash_next_model(&dir, &opts)?;
+        let reference = prefill(&mut model)?;
+        let ne = model.config.num_experts;
+        let mut counts = vec![1; (ne * model.config.num_hidden_layers) as usize];
+        counts[..ne as usize].fill(2);
+        model.residency.seed_lifetime_counts(&counts, 0);
+        crate::policy::hot_order::save_persisted_hot_order(
+            model.hot_order_path.as_deref().unwrap(),
+            &model.residency,
+        )?;
+        drop(model);
+
+        let mut reloaded = load_flash_next_model(&dir, &opts)?;
+        assert_eq!(reloaded.layer_hot_caps[0], ne);
+        assert!(reloaded.has_indirect_experts());
+        assert_eq!(
+            prefill(&mut reloaded)?
+                .iter()
+                .zip(reference)
+                .position(|(a, b)| *a != b),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn moving_an_active_expert_preserves_every_target_logit() -> Result<(), EngineError> {
+        let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
+        let opts = FlashNextLoadOptions {
+            hot_experts_per_layer: Some(237),
+            enable_eplb: false,
+            ..FlashNextLoadOptions::default()
+        };
+        let mut model = load_flash_next_model(dir.join("qwen4-35b-a3b"), &opts)?;
+        let layer = model.config.num_hidden_layers - 1;
+        let replay = |model: &mut LoadedModel| -> Result<Vec<u32>, EngineError> {
+            reset_states(model)?;
+            let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
+            let (tok, _) = prefill_tokens(model, &prompt, 0, true, false)?;
+            let (_, logits) =
+                forward_single_token(model, tok, prompt.len(), true, true, false, false)?;
+            let logits = logits.unwrap();
+            assert_eq!(logits.len(), model.config.active_lm_head_vocab as usize);
+            Ok(logits.into_iter().map(f32::to_bits).collect())
+        };
+        let baseline = replay(&mut model)?;
+        let pack: &RoutedPack = bytemuck::from_bytes(
+            &model.h_routed_pack.as_bytes()[..std::mem::size_of::<RoutedPack>()],
+        );
+        let hot = pack.ids[..pack.k_eff as usize]
+            .iter()
+            .copied()
+            .map(|e| e as u32)
+            .find(|&e| model.residency.slot_of(layer, e).unwrap() >= 0)
+            .expect("selected resident expert");
+        let cold = (0..model.config.num_experts)
+            .find(|&e| model.residency.slot_of(layer, e).unwrap() < 0)
+            .expect("host expert");
+        let slot = model.residency.slot_of(layer, hot)?;
+        let swap = SwapDecision {
+            layer_idx: layer,
+            evict_expert: hot,
+            promote_expert: cold,
+            vram_slot: slot,
+            promote_freq: 10,
+            evict_freq: 0,
+        };
+        let mut pending = false;
+        execute_expert_swap(&mut model, &swap, ExpertSwapMode::VerifyCopy, &mut pending)?;
+        model.ev_promo.wait()?;
+        assert_eq!(model.residency.slot_of(layer, hot)?, -1);
+        assert_eq!(model.residency.slot_of(layer, cold)?, slot);
+        assert_eq!(
+            replay(&mut model)?
+                .iter()
+                .zip(&baseline)
+                .position(|(a, b)| a != b),
+            None
+        );
+        let restore = SwapDecision {
+            evict_expert: cold,
+            promote_expert: hot,
+            ..swap
+        };
+        execute_expert_swap(
+            &mut model,
+            &restore,
+            ExpertSwapMode::DecodeCompute,
+            &mut pending,
+        )?;
+        model.ev_promo.wait()?;
+        assert_eq!(model.residency.slot_of(layer, hot)?, slot);
+        assert_eq!(
+            replay(&mut model)?
+                .iter()
+                .zip(&baseline)
+                .position(|(a, b)| a != b),
+            None
+        );
+        Ok(())
+    }
 }
