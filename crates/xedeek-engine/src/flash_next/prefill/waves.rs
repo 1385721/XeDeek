@@ -6,7 +6,7 @@ use xedeek_l0::{DeviceBuffer, Event, ImmediateList, KernelCatalog};
 
 use super::{d2h_slice, h2d_slice, record_meta_pair, NO_WAIT};
 use crate::causal_target::ExpertQuant;
-use crate::flash_next::model_types::{DevSlice, HostColdLayerSource, LoadedModel};
+use crate::flash_next::model_types::{DevSlice, HostColdLayerSource, LoadedModel, RoutedExperts};
 use crate::flash_next::moe_exec::INDIRECT_SLOT;
 use crate::flash_next::moe_exec::PreparedColdPrefill;
 use crate::flash_next::moe_packs::{
@@ -108,7 +108,7 @@ fn partition_and_list_cold(
         && model.pcie_miss_cap >= 2
         && exp_b > 0
         && model.h_pcie_stage.len() >= model.pcie_miss_cap * stride;
-    let indirect = matches!(model.expert_banks[layer], RoutedExperts::Direct { .. });
+    let indirect = model.has_indirect_experts();
     let ov = std::env::var("XEDEEK_PREFILL_GPU_MIN_TOKS")
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())

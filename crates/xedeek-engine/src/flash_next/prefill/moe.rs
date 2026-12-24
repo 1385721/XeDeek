@@ -412,7 +412,11 @@ pub(super) fn run_moe_prefill(
         let raw = &model.h_slot_table[layer * num_e..(layer + 1) * num_e];
         for (out, &s) in prefill_slots[..num_e].iter_mut().zip(raw) {
             let s = s - INDIRECT_SLOT;
-            *out = if s >= 0 && (s as usize) < lcap { s } else { -1 };
+            *out = if s >= 0 && (s as usize) < (lcap as usize) {
+                s
+            } else {
+                -1
+            };
         }
         &prefill_slots[..num_e]
     } else {
