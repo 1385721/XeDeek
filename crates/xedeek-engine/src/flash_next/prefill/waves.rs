@@ -100,15 +100,14 @@ fn partition_and_list_cold(
     let stride = exp_b
         + usize::from(model.ws.pcie_gu_gs.addr != 0) * 8
         + usize::from(model.ws.pcie_dn_gs.addr != 0) * 4;
-    let sc = &mut model.moe_scratch;
-    sc.gpu_cold_mask[..num_e].fill(0);
-    sc.gpu_cold_list.clear();
-
+    let indirect = model.has_indirect_experts();
     let can_stream = model.ws.pcie_gu_qw.addr != 0
         && model.pcie_miss_cap >= 2
         && exp_b > 0
         && model.h_pcie_stage.len() >= model.pcie_miss_cap * stride;
-    let indirect = model.has_indirect_experts();
+    let sc = &mut model.moe_scratch;
+    sc.gpu_cold_mask[..num_e].fill(0);
+    sc.gpu_cold_list.clear();
     let ov = std::env::var("XEDEEK_PREFILL_GPU_MIN_TOKS")
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
