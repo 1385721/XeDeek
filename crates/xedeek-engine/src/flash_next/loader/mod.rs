@@ -439,7 +439,10 @@ pub fn load_flash_next_model(
     let state_kv_vram_bytes =
         (state_arena.total_allocated_bytes() + kv_b + kv.d_kv_page_table.len() + ept_b + bs_b)
             as u64;
-    let pcie_miss_cap = if indirect || layer_hot_caps.iter().all(|&c| (c as usize) >= num_e) {
+    // Indirect prefill streams cold experts from pinned host RAM into the reserved PCIe
+    // staging slots via double-buffered H2D (budget.rs already reserves MAX_PCIE_MISSES).
+    // Indirect decode/verify still uses the host USM pointer table directly.
+    let pcie_miss_cap = if layer_hot_caps.iter().all(|&c| (c as usize) >= num_e) {
         0
     } else {
         opts.pcie_miss_cap

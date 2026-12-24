@@ -11,7 +11,8 @@ use super::{
 };
 use crate::flash_next::decode::moe::{inject_moe_residual, launch_shared_expert};
 use crate::flash_next::kernels::{moe_router_512_topk_prefill, moe_router_512_topk_with_hot_pack};
-use crate::flash_next::model_types::{DevSlice, LoadedModel};
+use crate::flash_next::model_types::{DevSlice, LoadedModel, RoutedExperts};
+use crate::flash_next::moe_exec::INDIRECT_SLOT;
 use crate::flash_next::moe_packs::{
     moe_meta_addrs, routed_pack_slices, ChunkHotHit, LblHostWorkspace, MoeMetaMut,
     PrefillMoeScratch, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE,
@@ -400,6 +401,23 @@ pub(super) fn run_moe_prefill(
     launch_shared_expert(model, layer, m as i32, false, false)?;
     model.ev_route.wait()?;
 
+    // For the indirect arena, `h_slot_table` holds `INDIRECT_SLOT + slot` (GPU USM table
+    // indices used by decode). Prefill uses the canonical VRAM hot arena plus the
+    // double-buffered H2D cold streaming path, so translate slots to `0..lcap` / `-1`.
+    let mut prefill_slots = [-1i16; crate::policy::residency::MAX_EXPERTS];
+    let slot_row: &[i16] = if matches!(
+        model.expert_banks[layer],
+        RoutedExperts::Direct { .. }
+    ) {
+        let raw = &model.h_slot_table[layer * num_e..(layer + 1) * num_e];
+        for (out, &s) in prefill_slots[..num_e].iter_mut().zip(raw) {
+            let s = s - INDIRECT_SLOT;
+            *out = if s >= 0 && (s as usize) < lcap { s } else { -1 };
+        }
+        &prefill_slots[..num_e]
+    } else {
+        &model.h_slot_table[layer * num_e..(layer + 1) * num_e]
+    };
     let num_groups = {
         let (ids, wts, keff) = routed_pack_slices(
             &model.h_prefill_routed_pack.as_bytes()[..SIZEOF_PREFILL_ROUTED_PACK],
@@ -408,7 +426,7 @@ pub(super) fn run_moe_prefill(
             &mut model.residency,
             &mut model.moe_scratch,
             model.h_prefill_moe_meta.as_bytes_mut(),
-            &model.h_slot_table[layer * num_e..(layer + 1) * num_e],
+            slot_row,
             layer,
             m,
             num_e,

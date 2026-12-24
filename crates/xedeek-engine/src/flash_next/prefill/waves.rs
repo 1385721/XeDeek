@@ -7,6 +7,7 @@ use xedeek_l0::{DeviceBuffer, Event, ImmediateList, KernelCatalog};
 use super::{d2h_slice, h2d_slice, record_meta_pair, NO_WAIT};
 use crate::causal_target::ExpertQuant;
 use crate::flash_next::model_types::{DevSlice, HostColdLayerSource, LoadedModel};
+use crate::flash_next::moe_exec::INDIRECT_SLOT;
 use crate::flash_next::moe_exec::PreparedColdPrefill;
 use crate::flash_next::moe_packs::{
     moe_meta_addrs, GpuColdEntry, LblHostWorkspace, MoeMetaMut, LBL_META_MAX_GROUPS,
@@ -107,12 +108,16 @@ fn partition_and_list_cold(
         && model.pcie_miss_cap >= 2
         && exp_b > 0
         && model.h_pcie_stage.len() >= model.pcie_miss_cap * stride;
+    let indirect = matches!(model.expert_banks[layer], RoutedExperts::Direct { .. });
     let ov = std::env::var("XEDEEK_PREFILL_GPU_MIN_TOKS")
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
         .unwrap_or(-1);
     if can_stream && ov != 0 && num_e > 0 {
-        if ov > 0 {
+        // The indirect arena has no CPU MoE tail; stream every cold expert through H2D.
+        if indirect {
+            sc.gpu_cold_mask[..num_e].fill(1);
+        } else if ov > 0 {
             for e in 0..num_e {
                 sc.gpu_cold_mask[e] = u8::from(sc.cold_cnt[e] >= ov);
             }
@@ -267,8 +272,9 @@ pub(super) fn run_cold_waves(
         &mut model.workspace_arena,
         model.ws,
     );
-    let Some(host) = model.expert_banks[layer].host() else {
-        return Ok((false, false));
+    let (is_indirect, host) = match &model.expert_banks[layer] {
+        RoutedExperts::Direct { .. } => (true, None),
+        RoutedExperts::Hybrid(h) => (false, Some(h)),
     };
     let (sc, stg) = (&model.moe_scratch, &mut model.h_pcie_stage);
     let (ev_dma, ev_wc, ev_wm) = (&model.ev_dma, &model.ev_wave_compute, &model.ev_wave_meta);
@@ -279,22 +285,35 @@ pub(super) fn run_cold_waves(
     let q = (model.gu_quant, model.dn_quant);
     let mctx = MoeLaunchCtx::new(&model.catalog, &model.config, q, ws.moe_mid.addr);
 
-    let source = HostColdLayerSource::new(host, lens, lgs.0, lgs.1);
-    let cpu_g = PreparedColdPrefill::build(
-        &source,
-        spec,
-        (0..num_e)
-            .filter(|&e| sc.cold_cnt[e] > 0 && sc.gpu_cold_mask[e] == 0)
-            .map(|e| {
-                let (o, c) = (sc.cold_off[e] as usize, sc.cold_cnt[e] as usize);
-                (e, &sc.cold_tok_ids[o..o + c], &sc.cold_wts[o..o + c])
-            }),
-    )?;
-    let (has_cpu, row_b) = (!cpu_g.is_empty(), total_m * h * 2);
+    let pinned_cold = match &model.expert_banks[layer] {
+        RoutedExperts::Direct { cold, .. } => Some(cold),
+        RoutedExperts::Hybrid(_) => None,
+    };
+    let hot_slots = model.layer_hot_caps[layer] as usize;
+    let cpu_g = match host {
+        Some(host) => {
+            let source = HostColdLayerSource::new(host, lens, lgs.0, lgs.1);
+            PreparedColdPrefill::build(
+                &source,
+                spec,
+                (0..num_e)
+                    .filter(|&e| sc.cold_cnt[e] > 0 && sc.gpu_cold_mask[e] == 0)
+                    .map(|e| {
+                        let (o, c) = (sc.cold_off[e] as usize, sc.cold_cnt[e] as usize);
+                        (e, &sc.cold_tok_ids[o..o + c], &sc.cold_wts[o..o + c])
+                    }),
+            )?
+        }
+        None => PreparedColdPrefill::Empty,
+    };
+    let has_cpu = !is_indirect && !cpu_g.is_empty();
+    let row_b = total_m * h * 2;
     let x_u16: &[u16] = bytemuck::cast_slice(&x_buf.as_bytes()[..row_b]);
     let y_u16: &mut [u16] = bytemuck::cast_slice_mut(&mut y_buf.as_bytes_mut()[..row_b]);
     if sc.gpu_cold_list.is_empty() {
-        cpu_g.eval(cpu, spec, total_m, x_u16, y_u16)?;
+        if has_cpu {
+            cpu_g.eval(cpu, spec, total_m, x_u16, y_u16)?;
+        }
         return Ok((false, has_cpu));
     }
 
@@ -349,7 +368,23 @@ pub(super) fn run_cold_waves(
                 }
                 let st = stg.as_bytes_mut();
                 for (i, ge) in wave.iter().enumerate() {
-                    let raws = host.view_raw_bytes(ge.eid, lens)?;
+                    let raws = match (pinned_cold, host) {
+                        (Some(cold), _) => {
+                            let slot =
+                                model.h_slot_table[layer * num_e + ge.eid] - INDIRECT_SLOT;
+                            let off = (slot as usize - hot_slots) * lens.total_bytes();
+                            let b = &cold.as_bytes()[off..off + lens.total_bytes()];
+                            let [gq, gs, dq, ds] = lens.as_bytes_array();
+                            [
+                                &b[..gq],
+                                &b[gq..gq + gs],
+                                &b[gq + gs..gq + gs + dq],
+                                &b[gq + gs + dq..lens.total_bytes()],
+                            ]
+                        }
+                        (None, Some(host)) => host.view_raw_bytes(ge.eid, lens)?,
+                        (None, None) => unreachable!("every arena has a cold source"),
+                    };
                     let gg: &[u8] = if gu_gs_b > 0 {
                         bytemuck::cast_slice(&lgs.0[2 * ge.eid..2 * ge.eid + 2])
                     } else {

@@ -182,6 +182,14 @@ pub(crate) fn prefill_with_hc(
             on_hc(model, cur_pos, chunk)?;
             output
         };
+        // Aila-style dynamic hot-set convergence: promote the chunk's hottest cold
+        // experts into VRAM (H2D in / D2H out, ownership conserved) before the next
+        // chunk, so long prompts progressively hit VRAM instead of PCIe staging.
+        if model.has_indirect_experts() && model.enable_eplb {
+            crate::flash_next::loader::experts::apply_prompt_hot_fill(
+                model, false, cur_pos + take,
+            )?;
+        }
         off += take;
     }
     if compute_logits {
