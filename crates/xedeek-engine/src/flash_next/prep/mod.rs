@@ -3,10 +3,7 @@
 
 pub(crate) mod budget;
 pub(crate) mod dhc;
-pub(crate) use crate::policy::hot_order;
 pub(crate) mod kv_paged;
-pub(crate) mod moe_exec;
-pub(crate) mod moe_packs;
 pub(crate) mod ple_table;
 pub(crate) mod qsa_cold_pool;
 pub(crate) mod sparse_slot_cache;
