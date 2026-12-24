@@ -338,9 +338,9 @@ pub fn load_flash_next_model(
     }
     let cold_spill =
         (host_plan.cold_backing == ColdExpertBacking::TmpFileMmap).then_some(spill_dir.as_path());
-    // Embedded MTP and ordinary decode can visit different expert layouts for the same prefix.
-    let indirect = manifest.has_embedded_mtp
-        && gu_q == ExpertQuant::W3A16G64
+    // Allow the indirect host-ownership-swapping arena for W3/W4 and W4/W4 Qwen4 MoE
+    // (including models without embedded MTP), keeping host RAM to cold experts only.
+    let indirect = matches!(gu_q, ExpertQuant::W3A16G64 | ExpertQuant::W4A16G128)
         && dn_q == ExpertQuant::W4A16G128
         && cold_spill.is_none()
         && !layer_hot_caps.contains(&0)
