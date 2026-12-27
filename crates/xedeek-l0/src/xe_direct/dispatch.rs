@@ -283,10 +283,11 @@ fn write_explicit_args(
     cross_thread: &mut [u8],
 ) -> L0Result<()> {
     let ct_len = cross_thread.len();
-    for slice_meta in info.explicit_args() {
-        let arg_idx = slice_meta.arg_index.ok_or_else(|| {
-            L0Error::Zebin("explicit_args returned entry without arg_index".into())
-        })? as usize;
+    for slice_meta in &info.payload_arguments {
+        let Some(arg_idx) = slice_meta.arg_index else {
+            continue;
+        };
+        let arg_idx = arg_idx as usize;
         let dst_start = slice_meta.offset as usize;
         let dst_end = dst_start + slice_meta.size as usize;
         let dst = cross_thread.get_mut(dst_start..dst_end).ok_or_else(|| {
@@ -429,11 +430,36 @@ fn append_simd1_packed_local_ids(
 }
 
 /// Encode BCS linear buffer copy packets (`XY_BLOCK_COPY_BLT` chunks + `MI_FLUSH_DW`).
+pub fn encode_bcs_copy_packets(
+    src_gpu_va: u64,
+    src_placement: XeBufferPlacement,
+    dst_gpu_va: u64,
+    dst_placement: XeBufferPlacement,
+    byte_len: usize,
+    out: &mut Vec<u32>,
+) -> L0Result<()> {
+    encode_bcs_blits(
+        src_gpu_va,
+        src_placement,
+        dst_gpu_va,
+        dst_placement,
+        byte_len,
+        out,
+    )?;
+    MiFlushDw {
+        flush_llc: true,
+        ..Default::default()
+    }
+    .emit(out);
+    Ok(())
+}
+
+/// Encode `XY_BLOCK_COPY_BLT` chunks for a linear copy without a trailing flush.
 ///
 /// Uses `XY_BPP_128_BIT` (`16 B/pixel`, `64 KiB` linear rows) whenever `src`/`dst` are
 /// 16-byte aligned to saturate DG2 BCS/PCIe bandwidth, falling back to `XY_BPP_8_BIT`
 /// for arbitrary sub-16-byte tails or unaligned offsets.
-pub fn encode_bcs_copy_packets(
+pub(crate) fn encode_bcs_blits(
     src_gpu_va: u64,
     src_placement: XeBufferPlacement,
     dst_gpu_va: u64,
@@ -516,12 +542,6 @@ pub fn encode_bcs_copy_packets(
         offset += chunk_bytes;
         remaining -= chunk_bytes;
     }
-
-    MiFlushDw {
-        flush_llc: true,
-        ..Default::default()
-    }
-    .emit(out);
     Ok(())
 }
 
@@ -700,6 +720,35 @@ pub fn encode_compute_walker_with_sync(
     flush_llc: bool,
     out: &mut Vec<u32>,
 ) {
+    encode_compute_walker_with_timestamp(
+        kernel,
+        payload,
+        ioh_offset,
+        group_size,
+        group_count,
+        None,
+        flush_llc,
+        out,
+    );
+}
+
+/// Encode `COMPUTE_WALKER` + post-dispatch `PIPE_CONTROL`, optionally folding a hardware
+/// `WriteTimestamp` into the same post-walker `PIPE_CONTROL` (avoiding a second CS stall
+/// or LLC flush inside the timed bracket).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Hardware packet encoder grouping walker geometry, payload, and timestamp address"
+)]
+pub(crate) fn encode_compute_walker_with_timestamp(
+    kernel: &LoadedKernel,
+    payload: &PackedDispatchPayload,
+    ioh_offset: u32,
+    group_size: [u32; 3],
+    group_count: [u32; 3],
+    end_timestamp_va: Option<u64>,
+    flush_llc: bool,
+    out: &mut Vec<u32>,
+) {
     let env = &kernel.ze_info.execution_env;
     let kernel_start_pointer = if payload.local_ids_by_runtime {
         kernel.text_offset
@@ -777,6 +826,10 @@ pub fn encode_compute_walker_with_sync(
     }
     .emit(out);
 
+    let (post_sync_operation, address) = match end_timestamp_va {
+        Some(va) => (PipeControl::POST_SYNC_OPERATION_WRITE_TIMESTAMP, va),
+        None => (PipeControl::POST_SYNC_OPERATION_NO_WRITE, 0),
+    };
     PipeControl {
         hdc_pipeline_flush_enable: true,
         untyped_data_port_cache_flush_enable: true,
@@ -784,6 +837,9 @@ pub fn encode_compute_walker_with_sync(
         pipe_control_flush_enable: flush_llc,
         command_streamer_stall_enable: true,
         flush_llc,
+        post_sync_operation,
+        destination_address_type: PipeControl::DAT_PPGTT,
+        address,
         ..Default::default()
     }
     .emit(out);
@@ -821,6 +877,14 @@ impl XeFencePage {
     pub(crate) fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
+    }
+
+    /// Latest sequence written by a retired batch's in-batch `MI_STORE_DATA_IMM`.
+    pub(crate) fn completed_seq(&self) -> u64 {
+        self.bo.cpu_ptr().map_or(0, |ptr| {
+            // SAFETY: `self.bo` is a live 4 KiB-aligned mapping; offset 0 holds the batch fence qword.
+            unsafe { &*ptr.add(BATCH_FENCE_OFFSET).cast::<AtomicU64>() }.load(Ordering::Acquire)
+        })
     }
 
     #[inline]
