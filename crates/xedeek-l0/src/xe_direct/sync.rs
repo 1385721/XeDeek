@@ -5,6 +5,7 @@
 //! `MI_SEMAPHORE_WAIT` (never host memory over PCIe). Signals write a monotonically increasing
 //! per-event target value, so a host `reset()` never races an in-flight GPU write.
 
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,6 @@ use super::device::{XeDevice, XeGen};
 use super::mem::XeBuffer;
 use super::packets_gen::{MiFlushDw, MiSemaphoreWait, MiStoreDataImm, PipeControl};
 use super::packets_gen20 as xe2;
-use super::uapi::DRM_XE_UFENCE_WAIT_OP_GTE;
 
 /// Byte stride between independent event slots (one cache line).
 pub(crate) const EVENT_SLOT_STRIDE: usize = 64;
@@ -22,10 +22,10 @@ const TS_START_OFFSET: u64 = 8;
 const TS_END_OFFSET: u64 = 16;
 /// Host wait timeout before reporting a hung GPU (`WAIT_USER_FENCE`).
 pub(crate) const XE_HOST_WAIT_TIMEOUT_NS: i64 = 30_000_000_000;
-/// Bounded userspace spin before falling back to `DRM_IOCTL_XE_WAIT_USER_FENCE` (avoids
-/// ~30–40 us GuC IRQ + kernel scheduler wakeup jitter on per-layer decode syncs while still
-/// sleeping with 0% CPU during long prefill batches).
-const EVENT_HOST_SPIN_BUDGET: Duration = Duration::from_millis(2);
+/// Bounded userspace spin before falling back to adaptive polling (covers single-token
+/// decode ops including ~2.7 ms `lm_head` without sleep-overshoot jitter while still sleeping
+/// with ~0% CPU during long prefill batches).
+const EVENT_HOST_SPIN_BUDGET: Duration = Duration::from_millis(5);
 
 /// GPU engine class a command is encoded for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +54,6 @@ pub(crate) struct XeWait {
 
 /// Backing storage for one `EventPool`.
 pub(crate) struct XeEventSlots {
-    device: XeDevice,
     host: XeBuffer,
     vram: XeBuffer,
     timestamps: bool,
@@ -70,7 +69,6 @@ impl XeEventSlots {
         // Freshly created xe.ko VRAM BOs are zero-cleared, matching every event's initial target 1.
         let vram = XeBuffer::alloc_vram(device, bytes)?;
         Ok(Self {
-            device: device.clone(),
             host,
             vram,
             timestamps,
@@ -126,11 +124,12 @@ impl XeEventSlots {
         ))
     }
 
-    /// Spin briefly on the host-coherent fence word, then block in `DRM_IOCTL_XE_WAIT_USER_FENCE`
-    /// until slot `index` reaches `value`.
+    /// Spin briefly on the host-coherent fence word, then back off with short sleeps until
+    /// slot `index` reaches `value` or `XE_HOST_WAIT_TIMEOUT_NS` expires.
     ///
-    /// Every submitted batch carries a KMD user fence whose completion wakes all waiters, so a
-    /// GPU `MI_STORE_DATA_IMM` into this slot is observed once its batch retires.
+    /// Persistent CCS rings signal events mid-batch via `MI_STORE_DATA_IMM` without retiring a
+    /// KMD user fence, so polling coherent WB Host SYSMEM works identically for both persistent
+    /// ring submissions and standalone batches with zero PCIe read traffic.
     pub(crate) fn wait_host(&self, index: u32, value: u64) -> L0Result<()> {
         let start = Instant::now();
         loop {
@@ -142,17 +141,24 @@ impl XeEventSlots {
             }
             std::hint::spin_loop();
         }
-        let addr = std::ptr::from_ref(self.host_word(index, 0)) as u64;
-        // SAFETY: `addr` points into the CPU-mapped host BO owned by `self` for the whole call.
-        unsafe {
-            self.device.wait_user_fence_addr(
-                addr,
-                value,
-                DRM_XE_UFENCE_WAIT_OP_GTE,
-                u64::MAX,
-                XE_HOST_WAIT_TIMEOUT_NS,
-                0,
-            )
+        let timeout = Duration::from_nanos(XE_HOST_WAIT_TIMEOUT_NS as u64);
+        let mut sleep_us = 50u64;
+        loop {
+            if self.host_value(index) >= value {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                return Err(L0Error::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "xe_direct event slot {index} timed out waiting for {value} \
+                         (observed {})",
+                        self.host_value(index)
+                    ),
+                )));
+            }
+            std::thread::sleep(Duration::from_micros(sleep_us));
+            sleep_us = (sleep_us * 2).min(250);
         }
     }
 }
@@ -294,6 +300,36 @@ pub(crate) fn encode_wait(gen: XeGen, engine: XeEngine, wait: &XeWait, out: &mut
     }
 }
 
+/// Emit only the VRAM timeline store for a CCS signal whose host fence write was already
+/// folded into the post-walker `PIPE_CONTROL`.
+pub(crate) fn encode_ccs_vram_signal_store(sig: &XeSignal, out: &mut Vec<u32>) {
+    MiStoreDataImm {
+        dword_length: 3,
+        force_write_completion_check: false,
+        store_qword: 1,
+        address: sig.vram_va,
+        immediate_data: sig.value,
+        ..Default::default()
+    }
+    .emit(out);
+}
+
+/// Emit VRAM + Host signal stores without CS completion-check stalls after an already-emitted
+/// post-walker `PIPE_CONTROL(hdc + untyped_dp + cs_stall)`.
+pub(crate) fn encode_ccs_signal_stores_posted(sig: &XeSignal, out: &mut Vec<u32>) {
+    for va in [sig.vram_va, sig.host_va] {
+        MiStoreDataImm {
+            dword_length: 3,
+            force_write_completion_check: false,
+            store_qword: 1,
+            address: va,
+            immediate_data: sig.value,
+            ..Default::default()
+        }
+        .emit(out);
+    }
+}
+
 /// Full CCS flush to memory (L3 + LLC) required before host or cross-engine visibility.
 pub(crate) fn encode_ccs_full_flush(out: &mut Vec<u32>) {
     PipeControl {
@@ -303,6 +339,25 @@ pub(crate) fn encode_ccs_full_flush(out: &mut Vec<u32>) {
         pipe_control_flush_enable: true,
         command_streamer_stall_enable: true,
         flush_llc: true,
+        ..Default::default()
+    }
+    .emit(out);
+}
+
+/// Flush and invalidate GPU L3/DC/RO caches before a persistent-ring CCS kernel reads
+/// CPU-written Host SYSMEM (`PinnedHostBuffer` / SVM) without a KMD `DRM_IOCTL_XE_EXEC` prologue.
+pub(crate) fn encode_ccs_sysmem_read_invalidate(out: &mut Vec<u32>) {
+    PipeControl {
+        hdc_pipeline_flush_enable: true,
+        untyped_data_port_cache_flush_enable: true,
+        dc_flush_enable: true,
+        pipe_control_flush_enable: true,
+        command_streamer_stall_enable: true,
+        flush_llc: true,
+        state_cache_invalidation_enable: true,
+        constant_cache_invalidation_enable: true,
+        texture_cache_invalidation_enable: true,
+        l3_read_only_cache_invalidation_enable: true,
         ..Default::default()
     }
     .emit(out);

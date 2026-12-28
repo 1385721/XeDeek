@@ -12,20 +12,27 @@ use std::time::{Duration, Instant};
 
 use crate::error::{L0Error, L0Result};
 
-use super::backend::{CcsCopyKernelSlot, XeBackend, XeModuleImage, ZERO_CHUNK_BYTES};
-use super::device::{XeDevice, XeGen};
+use super::backend::{
+    CcsCopyKernelSlot, XeBackend, XeCoherenceState, XeModuleImage, ZERO_CHUNK_BYTES,
+};
+use super::device::{XeDevice, XeGen, XE_BUMP_VA_LIMIT};
 use super::dispatch::{
     encode_bcs_blits, encode_ccs_batch_preamble, encode_ccs_mode_switch,
-    encode_compute_walker_with_timestamp, encode_fence_and_end, is_fused_eu_disabled_for_dpas,
-    pack_kernel_payload, CcsCachePolicy, CcsMode, XeFencePage, XeKernelArg,
+    encode_compute_walker_with_post_sync, encode_fence_and_end, is_fused_eu_disabled_for_dpas,
+    pack_kernel_payload, CcsCachePolicy, CcsMode, WalkerPostSync, XeFencePage, XeKernelArg,
 };
 use super::heap::LoadedKernel;
 use super::mem::{XeBuffer, XeBufferPlacement};
 use super::packets_gen::{MiBatchBufferStart, MiFlushDw, PipeControl};
 use super::prebaked::{encode_inline_write_ccs, encode_mem_copy_ccs, encode_zero_fill_ccs};
+use super::ring::{
+    persistent_ring_enabled, ring_slot_ioh_offset, ring_slot_stage_offset, XePersistentRing,
+    RING_SLOT_CMD_DWORDS, RING_SLOT_IOH_BYTES, RING_SLOT_STAGE_BYTES, RING_TAIL_DWORDS,
+};
 use super::sync::{
-    encode_signal, encode_signal_stores, encode_timestamp, encode_wait, XeEngine, XeSignal, XeWait,
-    TS_END_DELTA, XE_HOST_WAIT_TIMEOUT_NS,
+    encode_ccs_full_flush, encode_ccs_signal_stores_posted, encode_ccs_sysmem_read_invalidate,
+    encode_ccs_vram_signal_store, encode_signal, encode_signal_stores, encode_timestamp,
+    encode_wait, XeEngine, XeSignal, XeWait, TS_END_DELTA, XE_HOST_WAIT_TIMEOUT_NS,
 };
 use super::uapi::{DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT, DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY};
 
@@ -54,9 +61,13 @@ const BLIT_DWORDS: usize = 22;
 /// Tiny 4B-aligned fills (`< 256 B`) stay inline via `MI_STORE_DATA_IMM`; aligned `>= 256 B` fills
 /// replicate `zero_chunk` via the 256B-streaming ESIMD copy kernel on CCS.
 pub(crate) const INLINE_CCS_FILL_MAX_BYTES: usize = 256;
-/// Tiny 4B-aligned H2D writes (`< 256 B`) stay inline via `MI_STORE_DATA_IMM`; aligned `>= 256 B`
-/// H2D copies stream directly from SVM `PinnedHostBuffer` via the ESIMD copy kernel on CCS.
+/// Tiny 4B-aligned H2D writes (`<= 256 B`) stay inline via `MI_STORE_DATA_IMM`.
 const INLINE_CCS_H2D_MAX_BYTES: usize = 256;
+/// Chunked staged H2D cap (`64 KiB`, in `<= 16 KiB` ring-slot pieces) absorbing per-token
+/// `16 KiB` embedding and `<= 4 KiB` cold-MoE H2D writes with zero Host SYSMEM `flush_llc`.
+const STAGED_CCS_H2D_CHUNKED_MAX_BYTES: usize = 64 * 1024;
+/// IOH reservation for `CaptureAuxSlice` launch inside staged H2D (covers Gen12.5 320 B & Xe2 576 B).
+const STAGED_CCS_H2D_IOH_RESERVE: usize = 1024;
 /// Tiny 4B-aligned D2H/D2D copies (and `< 256 B` tails after CCS kernel copy) use
 /// `MI_COPY_MEM_MEM` on CCS; larger aligned copies use the 256B-streaming ESIMD copy kernel.
 const INLINE_CCS_COPY_MAX_BYTES: usize = 256;
@@ -104,11 +115,17 @@ struct EngineQueue {
     device: XeDevice,
     queue_id: u32,
     fence: XeFencePage,
+    ring: Option<Arc<XePersistentRing>>,
     last_seq: u64,
 }
 
 impl EngineQueue {
-    fn create(device: &XeDevice, engine: XeEngine) -> L0Result<Self> {
+    fn create(
+        device: &XeDevice,
+        engine: XeEngine,
+        use_ring: bool,
+        coherence: &XeCoherenceState,
+    ) -> L0Result<Self> {
         let info = device.info();
         let instance = match engine {
             XeEngine::Ccs => info.compute_engines().first().copied(),
@@ -121,21 +138,41 @@ impl EngineQueue {
             0
         };
         let queue_id = device.create_exec_queue(&[instance], flags)?;
-        match XeFencePage::new(device) {
-            Ok(fence) => Ok(Self {
-                device: device.clone(),
-                queue_id,
-                fence,
-                last_seq: 0,
-            }),
+        let fence = match XeFencePage::new(device) {
+            Ok(fence) => fence,
             Err(err) => {
                 let _ = device.destroy_exec_queue(queue_id);
-                Err(err)
+                return Err(err);
             }
-        }
+        };
+        let ring = if use_ring && engine == XeEngine::Ccs {
+            match XePersistentRing::new(device, queue_id) {
+                Ok(ring) => {
+                    let arc = Arc::new(ring);
+                    coherence.register_ccs_ring(&arc);
+                    Some(arc)
+                }
+                Err(err) => {
+                    let _ = device.destroy_exec_queue(queue_id);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            device: device.clone(),
+            queue_id,
+            fence,
+            ring,
+            last_seq: 0,
+        })
     }
 
     fn wait(&self, seq: u64) -> L0Result<()> {
+        if let Some(ring) = &self.ring {
+            return ring.wait_seq(seq);
+        }
         if seq == 0 {
             return Ok(());
         }
@@ -154,11 +191,58 @@ impl EngineQueue {
     }
 
     fn is_completed(&self, seq: u64) -> bool {
-        self.fence.completed_seq() >= seq
+        self.ring.as_deref().map_or_else(
+            || self.fence.completed_seq(),
+            XePersistentRing::completed_seq,
+        ) >= seq
     }
 
     fn wait_idle(&self) -> L0Result<()> {
-        self.wait(self.last_seq)
+        if let Some(ring) = &self.ring {
+            ring.wait_idle()
+        } else {
+            self.wait(self.last_seq)
+        }
+    }
+
+    fn park(&self) -> L0Result<()> {
+        if let Some(ring) = &self.ring {
+            ring.park()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn park_count(&self) -> u64 {
+        self.ring.as_deref().map_or(0, XePersistentRing::park_count)
+    }
+
+    fn begin_ring_slot(&self) -> L0Result<(usize, u64)> {
+        let ring = self
+            .ring
+            .as_ref()
+            .ok_or_else(|| L0Error::InvalidArgument("CCS persistent ring missing".into()))?;
+        Ok((ring.begin_slot()?, ring.ring_ioh_base_va()))
+    }
+
+    fn submit_ring_slot(
+        &mut self,
+        slot: usize,
+        ioh: &[u8],
+        h2d_stage: &[u8],
+        cmd: &mut Vec<u32>,
+        flush_dc: bool,
+        coherence: &XeCoherenceState,
+    ) -> L0Result<()> {
+        let ring = self.ring.as_ref().ok_or_else(|| {
+            L0Error::InvalidArgument("CCS persistent ring not initialized".into())
+        })?;
+        if !ring.is_armed() {
+            coherence.park_other_idle_ccs_rings(ring)?;
+        }
+        let seq = ring.submit_slot_with_options(slot, ioh, h2d_stage, cmd, flush_dc)?;
+        self.last_seq = seq;
+        Ok(())
     }
 
     fn submit_slot(
@@ -183,7 +267,11 @@ impl EngineQueue {
 
 impl Drop for EngineQueue {
     fn drop(&mut self) {
-        let _ = self.wait(self.last_seq);
+        if let Some(ring) = &self.ring {
+            let _ = ring.close_and_park();
+        } else {
+            let _ = self.wait(self.last_seq);
+        }
         let _ = self.device.destroy_exec_queue(self.queue_id);
     }
 }
@@ -193,16 +281,50 @@ struct BatchSlot {
     busy: Option<(XeEngine, u64)>,
 }
 
+/// Pending host-visible write state inside an open CCS batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostWriteState {
+    /// No host-memory writes pending flush/ordering.
+    Clean,
+    /// `launch_xe_copy_d2h_uc` (`st.uc`) wrote to Host SYSMEM; needs HDC/DC + `pipe_control_flush`.
+    UncachedD2h,
+    /// A CCS kernel wrote to Host SYSMEM through L3 WB; needs full `flush_llc`.
+    CachedL3Sysmem,
+}
+
+impl HostWriteState {
+    fn mark_uncached_d2h(&mut self) {
+        if *self == Self::Clean {
+            *self = Self::UncachedD2h;
+        }
+    }
+
+    const fn needs_llc_flush(self) -> bool {
+        matches!(self, Self::CachedL3Sysmem)
+    }
+
+    const fn needs_dc_flush(self) -> bool {
+        matches!(self, Self::UncachedD2h)
+    }
+}
+
 struct OpenBatch {
     engine: XeEngine,
     slot: usize,
     ioh_base_va: u64,
+    ioh_slot_offset: usize,
+    stage_slot_offset: usize,
+    ioh_uncached: bool,
     cmd: Vec<u32>,
     ioh: Vec<u8>,
+    h2d_stage: Vec<u8>,
     ccs_state: Option<CcsMode>,
-    /// True when a CCS kernel wrote to a `System` buffer (L3 WB) since the last full LLC flush.
-    dirty_sysmem_l3: bool,
+    host_write: HostWriteState,
     llc_flushed: bool,
+    /// `true` immediately after a CCS `COMPUTE_WALKER` whose post-dispatch `PIPE_CONTROL`
+    /// already flushed HDC/untyped data port and stalled CS, so a back-to-back `barrier()`
+    /// avoids emitting a redundant second `PIPE_CONTROL` stall.
+    post_walker_flushed: bool,
 }
 
 impl OpenBatch {
@@ -210,17 +332,51 @@ impl OpenBatch {
         let off = self.ioh.len();
         self.ioh.extend_from_slice(bytes);
         self.ioh.resize(self.ioh.len().next_multiple_of(64), 0);
-        off as u32
+        (self.ioh_slot_offset + off) as u32
+    }
+
+    fn push_h2d_stage(&mut self, bytes: &[u8]) -> u64 {
+        let off = self.h2d_stage.len();
+        self.h2d_stage.extend_from_slice(bytes);
+        self.h2d_stage
+            .resize(self.h2d_stage.len().next_multiple_of(64), 0);
+        self.ioh_base_va + (self.stage_slot_offset + off) as u64
+    }
+
+    fn finish_walker_signal(&mut self, sig: &XeSignal, folded_host_fence: bool) {
+        if folded_host_fence {
+            encode_ccs_vram_signal_store(sig, &mut self.cmd);
+            self.host_write = HostWriteState::Clean;
+            return;
+        }
+        let flush_mem = sig.timestamp_va.is_none() && self.host_write.needs_llc_flush();
+        encode_signal_stores(
+            XeEngine::Ccs,
+            sig.vram_va,
+            Some(sig.host_va),
+            sig.value,
+            flush_mem,
+            &mut self.cmd,
+        );
+        if flush_mem {
+            self.host_write = HostWriteState::Clean;
+            self.llc_flushed = true;
+        }
     }
 }
 
 /// In-order direct `xe.ko` command stream (one per `ImmediateList` / `CommandQueue`).
 pub(crate) struct XeStreamQueue {
     device: XeDevice,
-    // Engine queues drop (draining their last batch) before the slot BOs below are released.
+    // Engine queues drop (parking CCS ring / draining last batch) before slot BOs are released.
     ccs: Option<EngineQueue>,
     bcs: Option<EngineQueue>,
     home: XeEngine,
+    use_ccs_ring: bool,
+    coherence: Arc<XeCoherenceState>,
+    seen_bcs_epoch: u64,
+    seen_vm_bind_seq: u64,
+    seen_ccs_park_count: u64,
     instruction_base_va: u64,
     private_scratch_va: u64,
     zero_chunk_va: u64,
@@ -229,13 +385,14 @@ pub(crate) struct XeStreamQueue {
     open: Option<OpenBatch>,
     cmd_scratch: Vec<u32>,
     ioh_scratch: Vec<u8>,
+    h2d_stage_scratch: Vec<u8>,
     slots: Vec<BatchSlot>,
     next_slot: usize,
     handoff: XeBuffer,
     handoff_seq: u64,
     last_submitted: Option<XeEngine>,
     /// Last CCS hardware LRC state (`(ioh_base_va, CcsMode)`) programmed on `self.ccs`; reused
-    /// across consecutive CCS batches on the same slot to avoid 40x/tok `STATE_BASE_ADDRESS` stalls.
+    /// across consecutive CCS batches sharing the same `GeneralStateBaseAddress`.
     ccs_lrc_state: Option<(u64, CcsMode)>,
 }
 
@@ -245,11 +402,19 @@ impl XeStreamQueue {
         let device = backend.device().clone();
         // Zero-cleared by xe.ko at creation, matching `handoff_seq == 0`.
         let handoff = XeBuffer::alloc_vram(&device, 64)?;
+        let coherence = backend.coherence();
+        let seen_bcs_epoch = coherence.bcs_write_epoch();
+        let seen_vm_bind_seq = device.vm_bind_seq();
         Ok(Self {
             device,
             ccs: None,
             bcs: None,
             home,
+            use_ccs_ring: persistent_ring_enabled(),
+            coherence,
+            seen_bcs_epoch,
+            seen_vm_bind_seq,
+            seen_ccs_park_count: 0,
             instruction_base_va: backend.instruction_base_va(),
             private_scratch_va: backend.private_scratch_va(),
             zero_chunk_va: backend.zero_chunk_va(),
@@ -257,7 +422,8 @@ impl XeStreamQueue {
             ccs_d2h_uc_kernel: backend.ccs_d2h_uc_kernel_slot(),
             open: None,
             cmd_scratch: Vec::with_capacity(4096),
-            ioh_scratch: Vec::with_capacity(64 * 1024),
+            ioh_scratch: Vec::with_capacity(48 * 1024),
+            h2d_stage_scratch: Vec::with_capacity(RING_SLOT_STAGE_BYTES),
             slots: Vec::new(),
             next_slot: 0,
             handoff,
@@ -272,12 +438,18 @@ impl XeStreamQueue {
     }
 
     fn engine_queue(&mut self, engine: XeEngine) -> L0Result<&mut EngineQueue> {
+        let use_ring = self.use_ccs_ring && engine == XeEngine::Ccs;
         let slot = match engine {
             XeEngine::Ccs => &mut self.ccs,
             XeEngine::Bcs => &mut self.bcs,
         };
         if slot.is_none() {
-            *slot = Some(EngineQueue::create(&self.device, engine)?);
+            *slot = Some(EngineQueue::create(
+                &self.device,
+                engine,
+                use_ring,
+                &self.coherence,
+            )?);
         }
         slot.as_mut()
             .ok_or_else(|| L0Error::InvalidArgument("engine queue missing".into()))
@@ -291,6 +463,19 @@ impl XeStreamQueue {
         q.map_or(Ok(()), |q| q.wait(seq))
     }
 
+    fn slot_limits(&self, engine: XeEngine) -> (usize, usize, usize, usize) {
+        if engine == XeEngine::Ccs && self.use_ccs_ring {
+            (
+                RING_SLOT_CMD_DWORDS,
+                RING_SLOT_IOH_BYTES,
+                RING_SLOT_STAGE_BYTES,
+                RING_TAIL_DWORDS + TAIL_RESERVE_DWORDS,
+            )
+        } else {
+            (CMD_REGION_DWORDS, IOH_REGION_BYTES, 0, TAIL_RESERVE_DWORDS)
+        }
+    }
+
     /// Ensure an open batch on `engine` with room for `need_dw` command DWords and `need_ioh` bytes.
     fn begin(
         &mut self,
@@ -298,15 +483,32 @@ impl XeStreamQueue {
         need_dw: usize,
         need_ioh: usize,
     ) -> L0Result<&mut OpenBatch> {
-        if need_ioh + IOH_RESERVED > IOH_REGION_BYTES {
+        self.begin_with_stage(engine, need_dw, need_ioh, 0)
+    }
+
+    fn begin_with_stage(
+        &mut self,
+        engine: XeEngine,
+        need_dw: usize,
+        need_ioh: usize,
+        need_stage: usize,
+    ) -> L0Result<&mut OpenBatch> {
+        let (max_cmd_dw, max_ioh_bytes, max_stage_bytes, tail_reserve) = self.slot_limits(engine);
+        if need_ioh + IOH_RESERVED > max_ioh_bytes {
             return Err(L0Error::InvalidArgument(format!(
-                "indirect payload {need_ioh} B exceeds batch IOH capacity"
+                "indirect payload {need_ioh} B exceeds batch IOH capacity ({max_ioh_bytes} B)"
+            )));
+        }
+        if need_stage > max_stage_bytes {
+            return Err(L0Error::InvalidArgument(format!(
+                "staged H2D {need_stage} B exceeds slot stage capacity ({max_stage_bytes} B)"
             )));
         }
         let must_rotate = self.open.as_ref().is_some_and(|b| {
             b.engine != engine
-                || b.cmd.len() + need_dw + TAIL_RESERVE_DWORDS > CMD_REGION_DWORDS
-                || b.ioh.len() + need_ioh > IOH_REGION_BYTES
+                || b.cmd.len() + need_dw + tail_reserve > max_cmd_dw
+                || b.ioh.len() + need_ioh > max_ioh_bytes
+                || b.h2d_stage.len() + need_stage > max_stage_bytes
         });
         if must_rotate {
             self.submit()?;
@@ -328,33 +530,70 @@ impl XeStreamQueue {
     }
 
     fn open_batch(&mut self, engine: XeEngine) -> L0Result<()> {
-        self.engine_queue(engine)?;
-        // Prefer reusing the most recently used slot when already retired so consecutive CCS
-        // batches keep the same `GeneralStateBaseAddress` (`ioh_base_va`) and skip `SBA` stalls.
-        let prev_idx = if self.slots.is_empty() {
-            None
-        } else {
-            let p = (self.next_slot + self.slots.len() - 1) % self.slots.len();
-            self.is_slot_idle(&self.slots[p]).then_some(p)
-        };
-        let idx = if let Some(p) = prev_idx {
-            self.slots[p].busy = None;
-            p
-        } else {
-            let i = self.next_slot;
-            self.next_slot = (i + 1) % MAX_SLOTS;
-            if i == self.slots.len() {
-                self.slots.push(BatchSlot {
-                    bo: XeBuffer::alloc_vram_mappable(&self.device, SLOT_BYTES)?,
-                    busy: None,
-                });
-            } else if let Some((busy_engine, seq)) = self.slots[i].busy.take() {
-                self.wait_engine_seq(busy_engine, seq)?;
+        if engine == XeEngine::Bcs {
+            // Bounded park on engine switch + cross-stream L3 flush so BCS sees fresh GDDR6 data
+            // written by any persistent CCS ring in this context.
+            if let Some(ccs) = self.ccs.as_ref() {
+                ccs.park()?;
             }
-            i
-        };
+            self.coherence.prepare_bcs_read()?;
+        }
+        self.engine_queue(engine)?;
+        let (idx, ioh_base_va, ioh_slot_offset, stage_slot_offset, ioh_uncached) =
+            if engine == XeEngine::Ccs && self.use_ccs_ring {
+                let vm_seq = self.device.vm_bind_seq();
+                let ccs = self
+                    .ccs
+                    .as_ref()
+                    .ok_or_else(|| L0Error::InvalidArgument("CCS engine queue missing".into()))?;
+                if vm_seq != self.seen_vm_bind_seq {
+                    ccs.park()?;
+                    self.seen_vm_bind_seq = vm_seq;
+                }
+                let parks = ccs.park_count();
+                if parks != self.seen_ccs_park_count {
+                    self.ccs_lrc_state = None;
+                    self.seen_ccs_park_count = parks;
+                }
+                let (slot, ioh_base) = ccs.begin_ring_slot()?;
+                (
+                    slot,
+                    ioh_base,
+                    ring_slot_ioh_offset(slot),
+                    ring_slot_stage_offset(slot),
+                    false,
+                )
+            } else {
+                // Prefer reusing the most recently used slot when already retired so consecutive
+                // legacy CCS batches keep the same `GeneralStateBaseAddress` (`ioh_base_va`).
+                let prev_idx = if self.slots.is_empty() {
+                    None
+                } else {
+                    let p = (self.next_slot + self.slots.len() - 1) % self.slots.len();
+                    self.is_slot_idle(&self.slots[p]).then_some(p)
+                };
+                let i = if let Some(p) = prev_idx {
+                    self.slots[p].busy = None;
+                    p
+                } else {
+                    let next = self.next_slot;
+                    self.next_slot = (next + 1) % MAX_SLOTS;
+                    if next == self.slots.len() {
+                        self.slots.push(BatchSlot {
+                            bo: XeBuffer::alloc_vram_mappable(&self.device, SLOT_BYTES)?,
+                            busy: None,
+                        });
+                    } else if let Some((busy_engine, seq)) = self.slots[next].busy.take() {
+                        self.wait_engine_seq(busy_engine, seq)?;
+                    }
+                    next
+                };
+                (i, self.slots[i].bo.gpu_va(), 0, 0, false)
+            };
+
         let mut cmd = std::mem::take(&mut self.cmd_scratch);
         cmd.clear();
+        let bcs_epoch = self.coherence.bcs_write_epoch();
         if self.last_submitted.is_some_and(|e| e != engine) {
             let wait = XeWait {
                 vram_va: self.handoff.gpu_va(),
@@ -362,10 +601,17 @@ impl XeStreamQueue {
             };
             encode_wait(self.gen(), engine, &wait, &mut cmd);
         }
+        if engine == XeEngine::Ccs && self.use_ccs_ring && bcs_epoch != self.seen_bcs_epoch {
+            // A BCS DMA wrote VRAM since our last CCS batch; invalidate L3/DC/RO so CCS sees
+            // fresh GDDR6 bytes (covers both cross-stream and same-stream BCS writes).
+            self.seen_bcs_epoch = bcs_epoch;
+            encode_ccs_sysmem_read_invalidate(&mut cmd);
+        }
         let mut ioh = std::mem::take(&mut self.ioh_scratch);
         ioh.clear();
         ioh.resize(IOH_RESERVED, 0);
-        let ioh_base_va = self.slots[idx].bo.gpu_va();
+        let mut h2d_stage = std::mem::take(&mut self.h2d_stage_scratch);
+        h2d_stage.clear();
         let inherited_ccs = (engine == XeEngine::Ccs && self.last_submitted != Some(XeEngine::Bcs))
             .then_some(self.ccs_lrc_state)
             .flatten()
@@ -375,11 +621,16 @@ impl XeStreamQueue {
             engine,
             slot: idx,
             ioh_base_va,
+            ioh_slot_offset,
+            stage_slot_offset,
+            ioh_uncached,
             cmd,
             ioh,
+            h2d_stage,
             ccs_state: inherited_ccs,
-            dirty_sysmem_l3: false,
+            host_write: HostWriteState::Clean,
             llc_flushed: false,
+            post_walker_flushed: false,
         });
         Ok(())
     }
@@ -393,31 +644,60 @@ impl XeStreamQueue {
         let Some(mut batch) = self.open.take() else {
             return Ok(());
         };
-        self.handoff_seq += 1;
         // On CCS, only flush the 16 MiB L3 to GDDR6/PCIe when a kernel wrote to SYSMEM since the
         // last flush (or when BCS ran); intra-VRAM CCS batches stay L3-hot across submissions.
         let need_flush = match batch.engine {
             XeEngine::Bcs => !batch.llc_flushed,
-            XeEngine::Ccs => batch.dirty_sysmem_l3 && !batch.llc_flushed,
+            XeEngine::Ccs => batch.host_write.needs_llc_flush() && !batch.llc_flushed,
         };
-        encode_signal_stores(
-            batch.engine,
-            self.handoff.gpu_va(),
-            None,
-            self.handoff_seq,
-            need_flush,
-            &mut batch.cmd,
-        );
-        let slot = &mut self.slots[batch.slot];
-        let q = match batch.engine {
-            XeEngine::Ccs => self.ccs.as_mut(),
-            XeEngine::Bcs => self.bcs.as_mut(),
+        let ccs_on_ring = batch.engine == XeEngine::Ccs && self.use_ccs_ring;
+        if ccs_on_ring {
+            if need_flush {
+                encode_ccs_full_flush(&mut batch.cmd);
+            }
+        } else {
+            self.handoff_seq += 1;
+            encode_signal_stores(
+                batch.engine,
+                self.handoff.gpu_va(),
+                None,
+                self.handoff_seq,
+                need_flush,
+                &mut batch.cmd,
+            );
         }
-        .ok_or_else(|| L0Error::InvalidArgument("engine queue missing".into()))?;
-        let res = q.submit_slot(slot, batch.engine, &batch.ioh, &mut batch.cmd);
+        let res = if ccs_on_ring {
+            let q = self
+                .ccs
+                .as_mut()
+                .ok_or_else(|| L0Error::InvalidArgument("CCS engine queue missing".into()))?;
+            q.submit_ring_slot(
+                batch.slot,
+                &batch.ioh,
+                &batch.h2d_stage,
+                &mut batch.cmd,
+                batch.host_write.needs_dc_flush(),
+                &self.coherence,
+            )
+        } else {
+            let slot = &mut self.slots[batch.slot];
+            let q = match batch.engine {
+                XeEngine::Ccs => self.ccs.as_mut(),
+                XeEngine::Bcs => self.bcs.as_mut(),
+            }
+            .ok_or_else(|| L0Error::InvalidArgument("engine queue missing".into()))?;
+            q.submit_slot(slot, batch.engine, &batch.ioh, &mut batch.cmd)
+        };
         self.cmd_scratch = batch.cmd;
         self.ioh_scratch = batch.ioh;
+        self.h2d_stage_scratch = batch.h2d_stage;
         res?;
+        if ccs_on_ring && !batch.llc_flushed && !need_flush {
+            self.coherence.mark_ccs_l3_dirty();
+        }
+        if batch.engine == XeEngine::Bcs {
+            self.coherence.note_bcs_write();
+        }
         if batch.engine == XeEngine::Ccs {
             self.ccs_lrc_state = batch.ccs_state.map(|s| (batch.ioh_base_va, s));
         }
@@ -426,10 +706,26 @@ impl XeStreamQueue {
     }
 
     /// Submit the open batch and block until every submitted batch has retired.
+    ///
+    /// Keeps the CCS persistent ring armed across decode-step syncs (zero ioctls on hot path).
     pub(crate) fn synchronize(&mut self) -> L0Result<()> {
         self.submit()?;
         for q in [self.ccs.as_ref(), self.bcs.as_ref()].into_iter().flatten() {
             q.wait_idle()?;
+        }
+        self.slots.iter_mut().for_each(|s| s.busy = None);
+        Ok(())
+    }
+
+    /// Submit any open batch, drain BCS, and cleanly park the CCS persistent ring.
+    pub(crate) fn park(&mut self) -> L0Result<()> {
+        self.submit()?;
+        if let Some(bcs) = self.bcs.as_ref() {
+            bcs.wait_idle()?;
+        }
+        if let Some(ccs) = self.ccs.as_ref() {
+            ccs.wait_idle()?;
+            ccs.park()?;
         }
         self.slots.iter_mut().for_each(|s| s.busy = None);
         Ok(())
@@ -445,6 +741,35 @@ impl XeStreamQueue {
         signal: Option<&XeSignal>,
         wait: &[XeWait],
     ) -> L0Result<()> {
+        let reads_host_svm = self.use_ccs_ring
+            && args
+                .iter()
+                .any(|a| matches!(a, XeKernelArg::DevicePtr(va) if *va >= XE_BUMP_VA_LIMIT));
+        self.launch_inner(
+            kernel,
+            group_size,
+            group_count,
+            args,
+            signal,
+            wait,
+            reads_host_svm,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal CCS kernel launch with optional Host SYSMEM L3 read invalidation"
+    )]
+    fn launch_inner(
+        &mut self,
+        kernel: &LoadedKernel,
+        group_size: [u32; 3],
+        group_count: [u32; 3],
+        args: &[XeKernelArg<'_>],
+        signal: Option<&XeSignal>,
+        wait: &[XeWait],
+        invalidate_sysmem_read: bool,
+    ) -> L0Result<()> {
         let gen = self.gen();
         let payload = pack_kernel_payload(
             gen,
@@ -455,7 +780,7 @@ impl XeStreamQueue {
             self.private_scratch_va,
         )?;
         let instruction_base_va = self.instruction_base_va;
-        let need = LAUNCH_DWORDS + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS;
+        let need = LAUNCH_DWORDS + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 6;
         let cache_policy =
             if self.ccs_lrc_state.is_none() || self.last_submitted == Some(XeEngine::Bcs) {
                 CcsCachePolicy::InvalidateAll
@@ -465,6 +790,9 @@ impl XeStreamQueue {
         let b = self.begin(XeEngine::Ccs, need, payload.ioh_bytes.len())?;
         for w in wait {
             encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
+        }
+        if invalidate_sysmem_read {
+            encode_ccs_sysmem_read_invalidate(&mut b.cmd);
         }
         let ioh_offset = b.push_ioh(&payload.ioh_bytes);
         let env = &kernel.ze_info.execution_env;
@@ -481,6 +809,7 @@ impl XeStreamQueue {
                 b.ioh_base_va,
                 state,
                 cache_policy,
+                b.ioh_uncached,
                 &mut b.cmd,
             ),
             Some(prev) => encode_ccs_mode_switch(
@@ -497,37 +826,41 @@ impl XeStreamQueue {
         if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
             encode_timestamp(XeEngine::Ccs, ts, &mut b.cmd);
         }
-        let end_ts = signal.and_then(|s| s.timestamp_va.map(|ts| ts + TS_END_DELTA));
-        encode_compute_walker_with_timestamp(
+        let (post_sync, fold_host_fence) = match signal {
+            Some(sig) if sig.timestamp_va.is_none() && !b.host_write.needs_llc_flush() => (
+                WalkerPostSync::HostFence {
+                    host_va: sig.host_va,
+                    value: sig.value,
+                },
+                true,
+            ),
+            Some(sig) if sig.timestamp_va.is_some() => (
+                WalkerPostSync::Timestamp(sig.timestamp_va.unwrap_or(0) + TS_END_DELTA),
+                false,
+            ),
+            _ => (WalkerPostSync::None, false),
+        };
+        encode_compute_walker_with_post_sync(
             gen,
             kernel,
             &payload,
             ioh_offset,
             group_size,
             group_count,
-            end_ts,
+            post_sync,
             false,
             &mut b.cmd,
         );
         if let Some(sig) = signal {
-            let flush_mem = sig.timestamp_va.is_none() && b.dirty_sysmem_l3;
-            encode_signal_stores(
-                XeEngine::Ccs,
-                sig.vram_va,
-                Some(sig.host_va),
-                sig.value,
-                flush_mem,
-                &mut b.cmd,
-            );
-            if flush_mem {
-                b.dirty_sysmem_l3 = false;
-                b.llc_flushed = true;
-            }
+            b.finish_walker_signal(sig, fold_host_fence);
         }
+        b.post_walker_flushed = true;
         Ok(())
     }
 
-    /// Append an H2D copy, keeping small 4B-aligned uploads inline on CCS to avoid BCS0 handoffs.
+    /// Append an H2D copy, keeping tiny uploads (`<= 256 B`) inline via `MI_STORE_DATA_IMM`
+    /// and medium uploads (`257..=4096 B`) staged into the ring slot's `PAT = UC` WC VRAM slice
+    /// for a zero-L3-flush VRAM->VRAM `CaptureAuxSlice` copy.
     pub(crate) fn copy_h2d(
         &mut self,
         dst: (u64, XeBufferPlacement),
@@ -537,12 +870,13 @@ impl XeStreamQueue {
         wait: &[XeWait],
     ) -> L0Result<()> {
         let len = src_bytes.len();
-        let inline_ccs = len > 0
+        let on_ccs = self.home == XeEngine::Ccs
+            && self.open.as_ref().is_none_or(|b| b.engine == XeEngine::Ccs);
+        let inline_ccs = on_ccs
+            && len > 0
             && len <= INLINE_CCS_H2D_MAX_BYTES
             && dst.0.is_multiple_of(4)
-            && len.is_multiple_of(4)
-            && self.home == XeEngine::Ccs
-            && self.open.as_ref().is_none_or(|b| b.engine == XeEngine::Ccs);
+            && len.is_multiple_of(4);
         if inline_ccs {
             let gen = self.gen();
             let need = (len / 8 + 2) * 5 + 6 + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
@@ -555,9 +889,51 @@ impl XeStreamQueue {
             }
             encode_inline_write_ccs(dst.0, src_bytes, &mut b.cmd)?;
             b.llc_flushed = false;
+            b.post_walker_flushed = false;
             if let Some(sig) = signal {
                 encode_signal(XeEngine::Ccs, sig, &mut b.cmd);
                 b.llc_flushed = sig.timestamp_va.is_none();
+            }
+            return Ok(());
+        }
+        let staged_vram_h2d = on_ccs
+            && self.use_ccs_ring
+            && len > INLINE_CCS_H2D_MAX_BYTES
+            && len <= STAGED_CCS_H2D_CHUNKED_MAX_BYTES
+            && dst.0.is_multiple_of(64)
+            && len.is_multiple_of(4)
+            && self.ccs_copy_kernel().is_some();
+        if staged_vram_h2d {
+            let mut off = 0usize;
+            while off < len {
+                let piece = (len - off).min(RING_SLOT_STAGE_BYTES);
+                let (is_first, is_last) = (off == 0, off + piece == len);
+                let need_dw = LAUNCH_DWORDS
+                    + 360
+                    + if is_first {
+                        wait.len() * WAIT_DWORDS
+                    } else {
+                        0
+                    }
+                    + if is_last { SIGNAL_DWORDS } else { 0 };
+                // Reserve CMD + IOH + stage up front so `self.copy` never rotates slots after `stage_va`.
+                let stage_va = {
+                    let b = self.begin_with_stage(
+                        XeEngine::Ccs,
+                        need_dw,
+                        STAGED_CCS_H2D_IOH_RESERVE,
+                        piece.next_multiple_of(64),
+                    )?;
+                    b.push_h2d_stage(&src_bytes[off..off + piece])
+                };
+                self.copy(
+                    (dst.0 + off as u64, dst.1),
+                    (stage_va, XeBufferPlacement::Vram),
+                    piece,
+                    if is_last { signal } else { None },
+                    if is_first { wait } else { &[] },
+                )?;
+                off += piece;
             }
             return Ok(());
         }
@@ -586,6 +962,7 @@ impl XeStreamQueue {
         &mut self,
         kernel: &LoadedKernel,
         src_va: u64,
+        src_is_system: bool,
         dst_va: u64,
         dst_is_system: bool,
         total_chunks: usize,
@@ -597,6 +974,7 @@ impl XeStreamQueue {
         let one_i32 = 1i32.to_le_bytes();
         let zero_i32 = 0i32.to_le_bytes();
         let mut cur_wait = wait;
+        let mut need_sysmem_inv = self.use_ccs_ring && src_is_system;
         if full_rows > 0 {
             let chunks_b = (CCS_COPY_ROW_CHUNKS as i32).to_le_bytes();
             let hidden_b = ((CCS_COPY_ROW_CHUNKS * 128) as i32).to_le_bytes();
@@ -609,17 +987,19 @@ impl XeStreamQueue {
                 XeKernelArg::DevicePtr(src_va),
                 XeKernelArg::DevicePtr(dst_va),
             ];
-            self.launch(
+            self.launch_inner(
                 kernel,
                 [8, 1, 1],
                 [(CCS_COPY_ROW_CHUNKS / 8) as u32, full_rows as u32, 1],
                 &args,
                 if dst_is_system { None } else { sig },
                 cur_wait,
+                need_sysmem_inv,
             )?;
+            need_sysmem_inv = false;
             if dst_is_system {
                 if let Some(b) = self.open.as_mut() {
-                    b.dirty_sysmem_l3 = true;
+                    b.host_write = HostWriteState::CachedL3Sysmem;
                 }
                 if let Some(s) = sig {
                     self.emit_ccs_signal(s)?;
@@ -639,17 +1019,18 @@ impl XeStreamQueue {
                 XeKernelArg::DevicePtr(src_va + off),
                 XeKernelArg::DevicePtr(dst_va + off),
             ];
-            self.launch(
+            self.launch_inner(
                 kernel,
                 [8, 1, 1],
                 [rem_chunks.div_ceil(8) as u32, 1, 1],
                 &args,
                 if dst_is_system { None } else { signal },
                 cur_wait,
+                need_sysmem_inv,
             )?;
             if dst_is_system {
                 if let Some(b) = self.open.as_mut() {
-                    b.dirty_sysmem_l3 = true;
+                    b.host_write = HostWriteState::CachedL3Sysmem;
                 }
                 if let Some(s) = signal {
                     self.emit_ccs_signal(s)?;
@@ -664,7 +1045,7 @@ impl XeStreamQueue {
         if let Some(ts) = sig.timestamp_va {
             encode_timestamp(XeEngine::Ccs, ts + TS_END_DELTA, &mut b.cmd);
         }
-        let flush_mem = sig.timestamp_va.is_none() && b.dirty_sysmem_l3;
+        let flush_mem = sig.timestamp_va.is_none() && b.host_write.needs_llc_flush();
         encode_signal_stores(
             XeEngine::Ccs,
             sig.vram_va,
@@ -674,7 +1055,7 @@ impl XeStreamQueue {
             &mut b.cmd,
         );
         if flush_mem {
-            b.dirty_sysmem_l3 = false;
+            b.host_write = HostWriteState::Clean;
             b.llc_flushed = true;
         }
         Ok(())
@@ -699,15 +1080,25 @@ impl XeStreamQueue {
         {
             if let Some((_img, kernel)) = self.ccs_d2h_uc_kernel() {
                 // `launch_xe_copy_d2h_uc` writes with L1/L2 uncached directly to coherent PCIe
-                // Host SYSMEM, so `dirty_sysmem_l3` stays false and `self.launch` emits only a
-                // lightweight CS-stall + untyped-data-port flush (no 16 MiB L3 flush).
+                // Host SYSMEM (never reading Host SYSMEM), so `host_write` stays off L3 WB and
+                // no Host SYSMEM read invalidation or 16 MiB L3 flush is needed.
                 let n_dwords_b = n_dwords.to_le_bytes();
                 let args = [
                     XeKernelArg::DevicePtr(src.0),
                     XeKernelArg::DevicePtr(dst.0),
                     XeKernelArg::ByValue(&n_dwords_b),
                 ];
-                return self.launch(&kernel, group_size, group_count, &args, signal, wait);
+                let res =
+                    self.launch_inner(&kernel, group_size, group_count, &args, signal, wait, false);
+                // If no host-ordered fence signal was folded into this launch, ask the ring tail
+                // to flush HDC/DC before writing the completion mailbox so `st.uc` PCIe stores
+                // reach Host RAM before `synchronize()` returns.
+                if res.is_ok() && signal.is_none_or(|s| s.timestamp_va.is_some()) {
+                    if let Some(b) = self.open.as_mut() {
+                        b.host_write.mark_uncached_d2h();
+                    }
+                }
+                return res;
             }
         }
         if on_ccs
@@ -732,6 +1123,7 @@ impl XeStreamQueue {
                 self.launch_ccs_copy_chunks(
                     &kernel,
                     src.0,
+                    src.1 == XeBufferPlacement::System,
                     dst.0,
                     dst.1 == XeBufferPlacement::System,
                     body / CCS_COPY_CHUNK_BYTES,
@@ -768,10 +1160,14 @@ impl XeStreamQueue {
         wait: &[XeWait],
     ) -> L0Result<()> {
         let gen = self.gen();
-        let need = (len / 4) * 5 + 12 + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
+        let inv_sysmem = self.use_ccs_ring && src.1 == XeBufferPlacement::System;
+        let need = (len / 4) * 5 + 18 + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
         let b = self.begin(XeEngine::Ccs, need, 0)?;
         for w in wait {
             encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
+        }
+        if inv_sysmem {
+            encode_ccs_sysmem_read_invalidate(&mut b.cmd);
         }
         if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
             encode_timestamp(XeEngine::Ccs, ts, &mut b.cmd);
@@ -784,8 +1180,9 @@ impl XeStreamQueue {
             &mut b.cmd,
         )?;
         b.llc_flushed = false;
+        b.post_walker_flushed = false;
         if let Some(sig) = signal {
-            let flush_mem = sig.timestamp_va.is_none() && b.dirty_sysmem_l3;
+            let flush_mem = sig.timestamp_va.is_none() && b.host_write.needs_llc_flush();
             if let Some(ts) = sig.timestamp_va {
                 encode_timestamp(XeEngine::Ccs, ts + TS_END_DELTA, &mut b.cmd);
             }
@@ -798,7 +1195,7 @@ impl XeStreamQueue {
                 &mut b.cmd,
             );
             if flush_mem {
-                b.dirty_sysmem_l3 = false;
+                b.host_write = HostWriteState::Clean;
                 b.llc_flushed = true;
             }
         }
@@ -836,6 +1233,7 @@ impl XeStreamQueue {
             }
             encode_zero_fill_ccs(dst_va, len, &mut b.cmd)?;
             b.llc_flushed = false;
+            b.post_walker_flushed = false;
             if let Some(sig) = signal {
                 encode_signal(XeEngine::Ccs, sig, &mut b.cmd);
                 b.llc_flushed = sig.timestamp_va.is_none();
@@ -859,6 +1257,7 @@ impl XeStreamQueue {
                     self.launch_ccs_copy_chunks(
                         &kernel,
                         zero_va,
+                        false,
                         dst_va + done as u64,
                         false,
                         piece / CCS_COPY_CHUNK_BYTES,
@@ -916,15 +1315,21 @@ impl XeStreamQueue {
         let b = self.begin(engine, need, 0)?;
         for w in wait {
             encode_wait(gen, engine, w, &mut b.cmd);
+            b.post_walker_flushed = false;
         }
+        let already_flushed = engine == XeEngine::Ccs && b.post_walker_flushed;
         match engine {
-            XeEngine::Ccs => PipeControl {
-                hdc_pipeline_flush_enable: true,
-                untyped_data_port_cache_flush_enable: true,
-                command_streamer_stall_enable: true,
-                ..Default::default()
+            XeEngine::Ccs if already_flushed => {}
+            XeEngine::Ccs => {
+                PipeControl {
+                    hdc_pipeline_flush_enable: true,
+                    untyped_data_port_cache_flush_enable: true,
+                    command_streamer_stall_enable: true,
+                    ..Default::default()
+                }
+                .emit(&mut b.cmd);
+                b.post_walker_flushed = true;
             }
-            .emit(&mut b.cmd),
             XeEngine::Bcs => MiFlushDw::default().emit(&mut b.cmd),
         }
         if let Some(sig) = signal {
@@ -933,17 +1338,21 @@ impl XeStreamQueue {
                     if let Some(ts) = sig.timestamp_va {
                         encode_timestamp(XeEngine::Ccs, ts + TS_END_DELTA, &mut b.cmd);
                     }
-                    let flush_mem = sig.timestamp_va.is_none() && b.dirty_sysmem_l3;
-                    encode_signal_stores(
-                        XeEngine::Ccs,
-                        sig.vram_va,
-                        Some(sig.host_va),
-                        sig.value,
-                        flush_mem,
-                        &mut b.cmd,
-                    );
+                    let flush_mem = sig.timestamp_va.is_none() && b.host_write.needs_llc_flush();
+                    if already_flushed && !flush_mem && sig.timestamp_va.is_none() {
+                        encode_ccs_signal_stores_posted(sig, &mut b.cmd);
+                    } else {
+                        encode_signal_stores(
+                            XeEngine::Ccs,
+                            sig.vram_va,
+                            Some(sig.host_va),
+                            sig.value,
+                            flush_mem,
+                            &mut b.cmd,
+                        );
+                    }
                     if flush_mem {
-                        b.dirty_sysmem_l3 = false;
+                        b.host_write = HostWriteState::Clean;
                         b.llc_flushed = true;
                     }
                 }
@@ -961,13 +1370,34 @@ impl XeStreamQueue {
         wait: &[XeWait],
     ) -> L0Result<()> {
         let gen = self.gen();
-        let need = wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
+        let invalidate_for_ring = self.use_ccs_ring;
+        let need = wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 16;
         let b = self.begin(XeEngine::Ccs, need, 0)?;
         for w in wait {
             encode_wait(gen, XeEngine::Ccs, w, &mut b.cmd);
         }
         if let Some(ts) = signal.and_then(|s| s.timestamp_va) {
             encode_timestamp(XeEngine::Ccs, ts, &mut b.cmd);
+        }
+        if invalidate_for_ring {
+            // Ensure mutable-graph WC patches in second-level BOs are observed by L3/CS/CFE
+            // without a KMD exec prologue.
+            PipeControl {
+                hdc_pipeline_flush_enable: true,
+                untyped_data_port_cache_flush_enable: true,
+                dc_flush_enable: true,
+                flush_llc: true,
+                command_streamer_stall_enable: true,
+                command_cache_invalidate_enable: true,
+                state_cache_invalidation_enable: true,
+                constant_cache_invalidation_enable: true,
+                texture_cache_invalidation_enable: true,
+                vf_cache_invalidation_enable: true,
+                l3_read_only_cache_invalidation_enable: true,
+                pipe_control_flush_enable: true,
+                ..Default::default()
+            }
+            .emit(&mut b.cmd);
         }
         MiBatchBufferStart {
             address_space_indicator: MiBatchBufferStart::ASI_PPGTT,
@@ -979,8 +1409,11 @@ impl XeStreamQueue {
         .emit(&mut b.cmd);
         // The graph programs its own STATE_BASE_ADDRESS (its own IOH base); re-emit ours next.
         b.ccs_state = None;
+        b.llc_flushed = false;
+        b.post_walker_flushed = false;
         if let Some(sig) = signal {
             encode_signal(XeEngine::Ccs, sig, &mut b.cmd);
+            b.llc_flushed = sig.timestamp_va.is_none();
         }
         Ok(())
     }
@@ -988,7 +1421,7 @@ impl XeStreamQueue {
 
 impl Drop for XeStreamQueue {
     fn drop(&mut self) {
-        let _ = self.synchronize();
+        let _ = self.park();
     }
 }
 

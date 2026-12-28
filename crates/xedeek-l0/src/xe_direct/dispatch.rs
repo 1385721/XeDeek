@@ -161,7 +161,9 @@ pub const fn encode_preferred_slm_size(gen: XeGen, slm_bytes: u32, threads_per_w
     use xe2::pref_slm_allocation_size as x2;
     if slm_bytes == 0 {
         return match gen {
-            XeGen::Gen125 => 0,
+            // DG2 `PREF_SLM_ALLOCATION_SIZE::SLM_ENCODES_0K = 8` explicitly reclaims all 128 KiB
+            // per Xe-core for L1 data cache after prior SLM-using kernels (matching Intel NEO).
+            XeGen::Gen125 => pref_slm_allocation_size::SLM_ENCODES_0K,
             XeGen::Xe2 => x2::SLM_ENCODES_0K,
         };
     }
@@ -738,18 +740,22 @@ pub fn encode_ccs_preamble(
             disable_eu_fusion,
         },
         CcsCachePolicy::InvalidateAll,
+        false,
         out,
     );
 }
 
 /// Encode CCS compute pipeline state preamble, optionally skipping instruction/texture/constant
-/// cache invalidation on consecutive CCS batches that share the immutable instruction heap.
+/// cache invalidation on consecutive CCS batches that share the immutable instruction heap,
+/// and optionally marking `GeneralState`/`IndirectObject` MOCS uncached so CPU-written WC
+/// IOH buffers stay coherent across persistent ring wraps and mutable graph replays.
 pub(crate) fn encode_ccs_batch_preamble(
     gen: XeGen,
     instruction_base_va: u64,
     indirect_base_va: u64,
     mode: CcsMode,
     cache_policy: CcsCachePolicy,
+    ioh_uncached: bool,
     out: &mut Vec<u32>,
 ) {
     let invalidate_caches = matches!(cache_policy, CcsCachePolicy::InvalidateAll);
@@ -768,11 +774,16 @@ pub(crate) fn encode_ccs_batch_preamble(
     encode_state_compute_mode(gen, mode.large_grf, out);
 
     let mocs_wb = mocs_field(gen.mocs_wb());
+    let ioh_mocs = if ioh_uncached {
+        mocs_field(gen.mocs_uc())
+    } else {
+        mocs_wb
+    };
     StateBaseAddress {
         // On Gen12.5+ (Xe-HP / DG2 / Xe2), `COMPUTE_WALKER.IndirectDataStartAddress` is an offset
         // from `GeneralStateBaseAddress` (Intel NEO `state_base_address_xehp_and_later.inl`).
         general_state_base_address_modify_enable: true,
-        general_state_mocs: mocs_wb,
+        general_state_mocs: ioh_mocs,
         general_state_base_address: indirect_base_va,
         general_state_buffer_size_modify_enable: true,
         general_state_buffer_size: 0x000f_ffff,
@@ -781,7 +792,7 @@ pub(crate) fn encode_ccs_batch_preamble(
         surface_state_mocs: mocs_wb,
         dynamic_state_mocs: mocs_wb,
         indirect_object_base_address_modify_enable: true,
-        indirect_object_mocs: mocs_wb,
+        indirect_object_mocs: ioh_mocs,
         indirect_object_base_address: indirect_base_va,
         indirect_object_buffer_size_modify_enable: true,
         indirect_object_buffer_size: 0x000f_ffff,
@@ -921,6 +932,15 @@ pub fn encode_compute_walker(
     );
 }
 
+/// Optional post-sync write folded into the post-walker `PIPE_CONTROL` so timestamp brackets
+/// and host-ordered `ev_route` signals avoid a second pipeline stall.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WalkerPostSync {
+    None,
+    Timestamp(u64),
+    HostFence { host_va: u64, value: u64 },
+}
+
 /// Encode `COMPUTE_WALKER` + post-dispatch `PIPE_CONTROL`.
 ///
 /// When `flush_llc` is `false` (intra-batch in-order dependencies on the same CCS engine),
@@ -940,34 +960,34 @@ pub fn encode_compute_walker_with_sync(
     flush_llc: bool,
     out: &mut Vec<u32>,
 ) {
-    encode_compute_walker_with_timestamp(
+    encode_compute_walker_with_post_sync(
         gen,
         kernel,
         payload,
         ioh_offset,
         group_size,
         group_count,
-        None,
+        WalkerPostSync::None,
         flush_llc,
         out,
     );
 }
 
 /// Encode `COMPUTE_WALKER` + post-dispatch `PIPE_CONTROL`, optionally folding a hardware
-/// `WriteTimestamp` into the same post-walker `PIPE_CONTROL` (avoiding a second CS stall
-/// or LLC flush inside the timed bracket).
+/// `WriteTimestamp` or host-ordered `WriteImmediateData` fence into the same post-walker
+/// `PIPE_CONTROL` (avoiding a second CS stall or LLC flush).
 #[expect(
     clippy::too_many_arguments,
-    reason = "Hardware packet encoder grouping walker geometry, payload, and timestamp address"
+    reason = "Hardware packet encoder grouping walker geometry, payload, and post-sync target"
 )]
-pub(crate) fn encode_compute_walker_with_timestamp(
+pub(crate) fn encode_compute_walker_with_post_sync(
     gen: XeGen,
     kernel: &LoadedKernel,
     payload: &PackedDispatchPayload,
     ioh_offset: u32,
     group_size: [u32; 3],
     group_count: [u32; 3],
-    end_timestamp_va: Option<u64>,
+    post_sync: WalkerPostSync,
     flush_llc: bool,
     out: &mut Vec<u32>,
 ) {
@@ -1025,20 +1045,32 @@ pub(crate) fn encode_compute_walker_with_timestamp(
     }
     .emit(gen, out);
 
-    let (post_sync_operation, address) = match end_timestamp_va {
-        Some(va) => (PipeControl::POST_SYNC_OPERATION_WRITE_TIMESTAMP, va),
-        None => (PipeControl::POST_SYNC_OPERATION_NO_WRITE, 0),
+    let (post_sync_operation, address, immediate_data, flush_dc_and_pc) = match post_sync {
+        WalkerPostSync::None => (PipeControl::POST_SYNC_OPERATION_NO_WRITE, 0, 0, flush_llc),
+        WalkerPostSync::Timestamp(va) => (
+            PipeControl::POST_SYNC_OPERATION_WRITE_TIMESTAMP,
+            va,
+            0,
+            flush_llc,
+        ),
+        WalkerPostSync::HostFence { host_va, value } => (
+            PipeControl::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA,
+            host_va,
+            value,
+            true,
+        ),
     };
     PipeControl {
         hdc_pipeline_flush_enable: true,
         untyped_data_port_cache_flush_enable: true,
-        dc_flush_enable: flush_llc,
-        pipe_control_flush_enable: flush_llc,
+        dc_flush_enable: flush_dc_and_pc,
+        pipe_control_flush_enable: flush_dc_and_pc,
         command_streamer_stall_enable: true,
         flush_llc,
         post_sync_operation,
         destination_address_type: PipeControl::DAT_PPGTT,
         address,
+        immediate_data,
         ..Default::default()
     }
     .emit(out);
@@ -1779,7 +1811,10 @@ kernels:
         assert_eq!(encode_slm_size(XeGen::Gen125, 0), 0);
         assert_eq!(encode_slm_size(XeGen::Gen125, 2048), 2);
         assert_eq!(encode_slm_size(XeGen::Gen125, 33792), 7);
-        assert_eq!(encode_preferred_slm_size(XeGen::Gen125, 0, 32), 0);
+        assert_eq!(
+            encode_preferred_slm_size(XeGen::Gen125, 0, 32),
+            pref_slm_allocation_size::SLM_ENCODES_0K
+        );
         assert_eq!(
             encode_preferred_slm_size(XeGen::Gen125, 33792, 128),
             pref_slm_allocation_size::SLM_ENCODES_64K
@@ -1818,6 +1853,7 @@ kernels:
             0x10_0020_0000,
             mode,
             CcsCachePolicy::InvalidateAll,
+            false,
             &mut full,
         );
         let mut reuse = Vec::new();
@@ -1827,6 +1863,7 @@ kernels:
             0x10_0020_0000,
             mode,
             CcsCachePolicy::ReuseInstructionHeap,
+            false,
             &mut reuse,
         );
         assert_eq!(full.len(), 37);
