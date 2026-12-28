@@ -100,10 +100,14 @@ impl CompiledEngine {
             opts.kv_quant,
             e.max_ctx
         );
-        (t.cache.eagle3_nvme, t.spec.eagle3) = (
-            Some(t.cache.nvme_cache.with_fingerprint(fp)),
-            Some(Box::new((e, spec_cfg))),
+        let eagle_nvme = t.prefix_cache.as_ref().map_or_else(
+            || t.cache.nvme_cache.with_fingerprint(fp.clone()),
+            |pc| pc.with_nvme_fingerprint(fp.clone()),
         );
+        if eagle_nvme.enabled() && t.cache.h_nvme_stage.is_none() {
+            t.cache.h_nvme_stage = Some(t.runtime.alloc_pinned_aligned(16 * 1024 * 1024)?);
+        }
+        (t.cache.eagle3_nvme, t.spec.eagle3) = (Some(eagle_nvme), Some(Box::new((e, spec_cfg))));
         Ok(t)
     }
 

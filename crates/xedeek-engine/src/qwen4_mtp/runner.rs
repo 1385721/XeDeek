@@ -9,16 +9,14 @@ use xedeek_l0::{
     TypedResidual,
 };
 
-use super::super::dflash2::loader::DFLASH2_TOPK;
-use crate::flash_next::decode::moe::{
-    dispatch_inject_moe_residual, dispatch_resident_flash_moe, make_packed_step,
+use crate::causal_target::DevSlice;
+use crate::drafters::dflash2::loader::DFLASH2_TOPK;
+use crate::models::compiled::ops::dhc::{
+    dispatch_dynamic_hc_input, dispatch_inject_hc_block, dispatch_inject_moe_residual,
+    dispatch_resident_dhc_moe, make_packed_step,
 };
-use crate::flash_next::decode::{
-    dispatch_dense_qsa_attn, dispatch_inject_hc_block, FlashDispatchCtx,
-};
-use crate::flash_next::kernels::dispatch_qsa_qkv_gate_idx;
-use crate::flash_next::model_types::{DevSlice, LoadedModel};
-use crate::flash_next::runtime_ops::dispatch_dynamic_hc_input;
+use crate::models::compiled::ops::qsa::{dispatch_dense_qsa_attn, dispatch_qsa_qkv_gate_idx};
+use crate::models::compiled::CompiledEngine;
 use crate::moe::{MoeGpuCtx, GPU_VERIFY_TOPK};
 use crate::EngineError;
 
@@ -121,19 +119,20 @@ pub struct Qwen4MtpRunner {
 impl Qwen4MtpRunner {
     /// Loads Qwen4 Native MTP weights directly from `mtp_dir` into `model`'s `L0Context`.
     pub fn load_for_model(
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         mtp_dir: impl AsRef<Path>,
         max_ctx: usize,
     ) -> Result<Self, EngineError> {
-        xedeek_hf::precision::require_w4_draft(model.weight_precision)?;
+        let h = model.mtp_host();
+        xedeek_hf::precision::require_w4_draft(h.weight_precision)?;
         let (ctx, target_cfg, target_dir) = (
-            model.runtime.context().clone(),
-            model.config,
-            model.model_dir.clone(),
+            h.runtime.context().clone(),
+            h.cfg,
+            h.model_dir.to_path_buf(),
         );
         let (cfg, w, s, max_ctx, vram_bytes) = load_mtp_hf_dir(
             &ctx,
-            model.runtime.compute()?,
+            h.runtime.compute()?,
             mtp_dir.as_ref(),
             &target_dir,
             &target_cfg,
@@ -204,35 +203,32 @@ impl Qwen4MtpRunner {
         (self.kv_len, self.last_out_row, self.has_pending_hc) = (0, 0, false);
     }
 
-    /// Saves a single `[1, 8192]` FP16 `target_hc_hidden` slice from `model.ws.x_hc` at `row_idx`.
+    /// Saves a single `[1, 8192]` FP16 `target_hc_hidden` slice from `model.ws.d_xhc` at `row_idx`.
     pub fn save_last_target_hc(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         row_idx: usize,
     ) -> Result<(), EngineError> {
         let row_b = 4 * (self.cfg.hidden_size as usize) * 2;
-        let list = model.runtime.compute()?;
-        model
-            .ws
-            .x_hc
-            .offset_bytes(row_idx * row_b)
-            .copy_d2d_to_slice(
-                &model.workspace_arena,
-                &mut self.s.arena,
-                self.s.d.last_target_hc,
-                list,
-                row_b,
-                None,
-                &[],
-            )?;
+        let h = model.mtp_host();
+        let list = h.runtime.compute()?;
+        h.ws.d_xhc.offset_bytes(row_idx * row_b).copy_d2d_to_slice(
+            h.ws_arena,
+            &mut self.s.arena,
+            self.s.d.last_target_hc,
+            list,
+            row_b,
+            None,
+            &[],
+        )?;
         self.has_pending_hc = true;
         Ok(())
     }
 
-    /// Feeds `toks` paired with `hc` (from `model.workspace_arena`) into MTP's 1-layer QSA KV cache (no LM head).
+    /// Feeds `toks` paired with `hc` (from `model.ws_arena`) into MTP's 1-layer QSA KV cache (no LM head).
     pub fn prefill_context(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         toks: &[i32],
         hc: DevSlice,
     ) -> Result<(), EngineError> {
@@ -247,7 +243,7 @@ impl Qwen4MtpRunner {
     /// Feeds the previously saved `last_target_hc` paired with `next_tok` into MTP KV (no LM head).
     pub fn feed_pending_hc(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         next_tok: i32,
     ) -> Result<(), EngineError> {
         if std::mem::take(&mut self.has_pending_hc) {
@@ -259,7 +255,7 @@ impl Qwen4MtpRunner {
     /// Runs one MTP draft chunk from `ModelWs`, `Pending`, or `SelfRow` and returns LM-head output.
     pub(crate) fn draft(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         toks: &[i32],
         src: MtpTargetHcSrc,
         readout: MtpReadoutMode,
@@ -286,22 +282,20 @@ impl Qwen4MtpRunner {
 
     fn embed_and_fuse_chunk_input(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         toks: &[i32],
         src: MtpTargetHcSrc,
     ) -> Result<(), EngineError> {
         let (m, mi, eps) = (toks.len(), toks.len() as i32, self.cfg.rms_norm_eps);
         let (h, hi) = (self.cfg.hidden_size as usize, self.cfg.hidden_size as i32);
         let (vmax, emb_b) = (self.cfg.vocab_size.saturating_sub(1) as i32, h * 2);
-        let (raw, stage) = (
-            model.embed_tokens_f16.as_slice(),
-            self.s.h_embed_stage.as_bytes_mut(),
-        );
+        let host = model.mtp_host();
+        let (raw, stage) = (host.embed_tokens_f16, self.s.h_embed_stage.as_bytes_mut());
         for (ti, &tok) in toks.iter().enumerate() {
             let off = (tok.clamp(0, vmax) as usize) * emb_b;
             stage[ti * emb_b..(ti + 1) * emb_b].copy_from_slice(&raw[off..off + emb_b]);
         }
-        let (cat, list, w, d) = (&model.catalog, model.runtime.compute()?, &self.w, self.s.d);
+        let (cat, list, w, d) = (host.catalog, host.runtime.compute()?, &self.w, self.s.d);
         let (wa, sa, misc) = (&w.weight_arena, &mut self.s.arena, MiscKernels::new(cat));
         d.embed
             .copy_h2d(sa, list, &self.s.h_embed_stage, 0, m * emb_b, None, &[])?;
@@ -327,9 +321,7 @@ impl Qwen4MtpRunner {
         {
             let mut sc = sa.disjoint_scope();
             let x = match src {
-                MtpTargetHcSrc::ModelWs(sl) => {
-                    sl.as_typed_ref::<u16>(&model.workspace_arena, hc_n)?
-                }
+                MtpTargetHcSrc::ModelWs(sl) => sl.as_typed_ref::<u16>(host.ws_arena, hc_n)?,
                 MtpTargetHcSrc::Pending => d.last_target_hc.borrow_ref::<u16>(&mut sc, hc_n)?,
                 MtpTargetHcSrc::SelfRow => d
                     .x_hc
@@ -363,37 +355,13 @@ impl Qwen4MtpRunner {
         Ok(())
     }
 
-    fn with_mtp_ctx<R>(
-        &self,
-        model: &mut LoadedModel,
-        f: impl FnOnce(&mut FlashDispatchCtx<'_>, &mut ImmediateList) -> Result<R, EngineError>,
-    ) -> Result<R, EngineError> {
-        let mut ws = model.ws;
-        ws.base.x_hc = self.s.d.x_hc;
-        let mut ctx = FlashDispatchCtx {
-            catalog: &model.catalog,
-            cfg: &self.cfg,
-            weight_arena: &self.w.weight_arena,
-            ws_arena: &mut model.workspace_arena,
-            ws,
-            nvfp4_seq: None,
-            rope_addrs_per_slot: [(ws.rope_cos.addr(), ws.rope_sin.addr());
-                crate::flash_next::model_types::MAX_FLASH_NEXT_BATCH_SIZE],
-            kv_quant: xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
-            gu_quant: self.w.moe_quants[0],
-            dn_quant: self.w.moe_quants[1],
-            d_slot_table: self.w.d_slot_table.addr(),
-            max_ctx: self.max_ctx,
-            sparse_budget: self.max_ctx,
-            moe_top_p: 0.0,
-            moe_min_k: 0,
-        };
-        f(&mut ctx, model.runtime.compute()?)
-    }
-
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single linear 1-layer MTP forward chunk"
+    )]
     fn forward_chunk(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         toks: &[i32],
         target_hc: MtpTargetHcSrc,
         readout: Option<MtpReadoutMode>,
@@ -413,123 +381,128 @@ impl Qwen4MtpRunner {
             v_scales: d.v_scales.addr(),
             page_table: d.page_table.addr(),
         };
-        let qsa = self
-            .w
-            .layer
-            .qsa()
-            .ok_or_else(|| EngineError::Runtime("MTP layer missing QSA mixer".into()))?;
-        self.with_mtp_ctx(model, |ctx, list| {
-            let ws = ctx.ws;
-            let base = (ctx.catalog, ctx.cfg, ctx.weight_arena, &ws);
+        let qsa = &self.w.layer.qsa;
+        {
+            let h = model.mtp_host();
+            let mut ws = h.ws;
+            ws.d_xhc = d.x_hc;
+            let (cat, wa, wsa, list) = (
+                h.catalog,
+                &self.w.weight_arena,
+                h.ws_arena,
+                h.runtime.compute()?,
+            );
             dispatch_dynamic_hc_input(
-                base,
+                (cat, &self.cfg, wa, &ws),
                 list,
-                ctx.ws_arena,
+                wsa,
                 &self.w.layer.attn_hc.dhc,
-                (ws.x_hc, ws.norm, Some(ws.hc_post.addr())),
+                (ws.d_xhc, ws.d_norm, Some(ws.d_hc_post.addr())),
                 mi,
             )?;
             let (has_g, _) = dispatch_qsa_qkv_gate_idx(
-                ctx.catalog,
-                list,
-                ctx.cfg,
-                ctx.weight_arena,
-                ctx.ws_arena,
-                &ws,
-                qsa,
-                None,
-                mi,
-                false,
+                cat, list, &self.cfg, wa, wsa, &ws, qsa, None, mi, false,
             )?;
             let addrs = (
-                ws.qkv.addr(),
-                ws.q_rot.addr(),
-                has_g.then_some(ws.attn_gate.addr()),
-                ws.attn_out.addr(),
+                ws.d_qkv.addr(),
+                ws.d_q_rot.addr(),
+                has_g.then_some(ws.d_attn_gate.addr()),
+                ws.d_attn_out.addr(),
                 0,
             );
             dispatch_dense_qsa_attn(
-                ctx,
+                (
+                    cat,
+                    &self.cfg,
+                    wa,
+                    &ws,
+                    xedeek_core::quant::kv_q4::KvQuantMode::Q8_0,
+                ),
                 list,
                 qsa,
                 addrs,
-                DevSlice::null(),
-                kv,
-                0,
-                (mi, pos_local as i32),
-                false,
+                (
+                    DevSlice::null(),
+                    kv,
+                    (ws.d_rope_cos.addr(), ws.d_rope_sin.addr()),
+                ),
+                (self.max_ctx, self.max_ctx, mi, pos_local as i32),
+                (false, true),
+            )?;
+            qsa.o_proj
+                .linear_f16(cat, list, wa, wsa, (ws.d_attn_out, ws.d_mlp_out), mi)?;
+            dispatch_inject_hc_block(
+                (cat, self.cfg.hidden_size as usize, &ws),
+                list,
                 true,
+                ws.d_mlp_out,
+                DevSlice::null(),
+                m,
             )?;
-            qsa.o_proj.linear_f16(
-                ctx.catalog,
-                list,
-                ctx.weight_arena,
-                ctx.ws_arena,
-                (ws.attn_out, ws.attn_proj),
-                mi,
-            )?;
-            dispatch_inject_hc_block(ctx, list, true, ws.attn_proj, DevSlice::null(), m)?;
             dispatch_dynamic_hc_input(
-                (ctx.catalog, ctx.cfg, ctx.weight_arena, &ws),
+                (cat, &self.cfg, wa, &ws),
                 list,
-                ctx.ws_arena,
+                wsa,
                 &self.w.layer.mlp_hc.dhc,
-                (ws.x_hc, ws.norm, Some(ws.hc_post.addr())),
+                (ws.d_xhc, ws.d_norm, Some(ws.d_hc_post.addr())),
                 mi,
-            )
-        })?;
+            )?;
+        }
         self.kv_len += m;
         self.run_mtp_moe(model, m)?;
         self.last_out_row = m - 1;
         let Some(readout) = readout else {
             // Ensure async H2D from `h_embed_stage` / `h_y_cpu` completes before the next prefill subchunk rewrites them.
-            model.runtime.compute()?.synchronize()?;
+            model.mtp_host().runtime.compute()?.synchronize()?;
             return Ok(None);
         };
         let last_off = (m - 1) * 8 * self.cfg.hidden_size as usize;
-        self.with_mtp_ctx(model, |ctx, list| {
+        {
+            let h = model.mtp_host();
+            let mut ws = h.ws;
+            ws.d_xhc = d.x_hc;
             dispatch_dynamic_hc_input(
-                (ctx.catalog, ctx.cfg, ctx.weight_arena, &ctx.ws),
-                list,
-                ctx.ws_arena,
+                (h.catalog, &self.cfg, &self.w.weight_arena, &ws),
+                h.runtime.compute()?,
+                h.ws_arena,
                 &self.w.final_dhc,
-                (ctx.ws.x_hc.offset_bytes(last_off), ctx.ws.norm, None),
+                (ws.d_xhc.offset_bytes(last_off), ws.d_norm, None),
                 1,
-            )
-        })?;
+            )?;
+        }
         self.run_mtp_lm_head(model, toks[m - 1], readout).map(Some)
     }
 
     fn run_mtp_lm_head(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         tok: i32,
         readout: MtpReadoutMode,
     ) -> Result<MtpDraftOutput, EngineError> {
-        let compat = model.lm_head.in_features == self.cfg.hidden_size as i32
-            && model.lm_head.out_features > 0;
+        let h = model.mtp_host();
+        let compat =
+            h.lm_head.in_features == self.cfg.hidden_size as i32 && h.lm_head.out_features > 0;
         let mode = self
             .vocab_fallback
             .select_lm_head(&self.w.vocab_map, tok, compat);
         self.vocab_fallback.record_mode(mode);
         let full = mode == MtpLmHeadMode::TargetFullVocab;
-        let (cat, ws, list, d) = (&model.catalog, model.ws, model.runtime.compute()?, self.s.d);
+        let (cat, ws, list, d) = (h.catalog, h.ws, h.runtime.compute()?, self.s.d);
         let (logits, vocab) = if full {
-            let lm = model.lm_head;
-            lm.linear_f16(
+            h.lm_head.linear_f16(
                 cat,
                 list,
-                &model.weight_arena,
-                &mut model.workspace_arena,
-                (ws.norm, ws.logits_f16),
+                h.weight_arena,
+                h.ws_arena,
+                (ws.d_norm, ws.d_logits_f16),
                 1,
             )?;
-            (ws.logits_f16.addr(), lm.out_features)
+            (ws.d_logits_f16.addr(), h.lm_head.out_features)
         } else {
             let lm = self.w.lm_head;
             let x = ws
-                .norm
-                .as_typed_ref::<u16>(&model.workspace_arena, lm.in_features as usize)?;
+                .d_norm
+                .as_typed_ref::<u16>(h.ws_arena, lm.in_features as usize)?;
             let out = d
                 .logits_f16
                 .as_typed_mut::<u16>(&mut self.s.arena, lm.out_features as usize)?;
@@ -542,31 +515,29 @@ impl Qwen4MtpRunner {
 
     fn readout_mtp_logits(
         &mut self,
-        model: &mut LoadedModel,
+        model: &mut CompiledEngine,
         logits: u64,
         vocab: i32,
         full: bool,
         readout: MtpReadoutMode,
     ) -> Result<MtpDraftOutput, EngineError> {
-        let (cat, ws, list, d) = (&model.catalog, model.ws, model.runtime.compute()?, self.s.d);
+        let h = model.mtp_host();
+        let (cat, ws, list, d) = (h.catalog, h.ws, h.runtime.compute()?, self.s.d);
         match readout {
             MtpReadoutMode::GreedyWithProb => {
                 // 32-WG 2-stage Top-16 kernel (with on-GPU vocab mapping) avoids 1-WG Top-64 tail latency on `m = 1`.
-                let vm = (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten();
-                Dflash2Kernels::new(cat).dflash2_topk_candidates(
-                    list,
-                    &Dflash2TopkCandidatesArgs {
-                        is_f16: true,
-                        logits,
-                        out_vals: d.topk_vals.addr(),
-                        out_ids: d.topk_ids.addr(),
-                        draft_vocab_map: vm,
-                        scratch_vals: d.topk16_scratch_vals.addr(),
-                        scratch_ids: d.topk16_scratch_ids.addr(),
-                        block_size: 1,
-                        vocab,
-                    },
-                )?;
+                let a = Dflash2TopkCandidatesArgs {
+                    is_f16: true,
+                    logits,
+                    out_vals: d.topk_vals.addr(),
+                    out_ids: d.topk_ids.addr(),
+                    draft_vocab_map: (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten(),
+                    scratch_vals: d.topk16_scratch_vals.addr(),
+                    scratch_ids: d.topk16_scratch_ids.addr(),
+                    block_size: 1,
+                    vocab,
+                };
+                Dflash2Kernels::new(cat).dflash2_topk_candidates(list, &a)?;
                 let (vals, ids) = sync_topk_host(&mut self.s, list, DFLASH2_TOPK * 4, 4)?;
                 Ok(MtpDraftOutput::Greedy {
                     tok: ids[0],
@@ -588,8 +559,7 @@ impl Qwen4MtpRunner {
                 let (vals_s, raw_ids) = sync_topk_host(&mut self.s, list, nb, nb)?;
                 let mut vals = [0.0f32; GPU_VERIFY_TOPK];
                 vals.copy_from_slice(vals_s);
-                let vmap = &self.w.vocab_map;
-                let map_p = !full && !vmap.is_empty();
+                let (vmap, map_p) = (&self.w.vocab_map, !full && !self.w.vocab_map.is_empty());
                 let ids = std::array::from_fn(|i| {
                     let r = raw_ids[i];
                     if map_p && r >= 0 {
@@ -605,8 +575,7 @@ impl Qwen4MtpRunner {
                 {
                     let mut sc = self.s.arena.disjoint_scope();
                     let logits_buf = if full {
-                        ws.logits_f16
-                            .as_typed_ref::<u16>(&model.workspace_arena, v_u)?
+                        ws.d_logits_f16.as_typed_ref::<u16>(h.ws_arena, v_u)?
                     } else {
                         d.logits_f16.borrow_ref::<u16>(&mut sc, v_u)?
                     };
@@ -624,8 +593,8 @@ impl Qwen4MtpRunner {
                         logits_buf,
                         out_tok,
                         vm,
-                        ws.argmax_vals.addr(),
-                        ws.argmax_idxs.addr(),
+                        ws.d_argmax_vals.addr(),
+                        ws.d_argmax_idxs.addr(),
                         1,
                         vocab,
                         !full,
@@ -640,40 +609,42 @@ impl Qwen4MtpRunner {
         }
     }
 
-    fn run_mtp_moe(&mut self, model: &mut LoadedModel, m: usize) -> Result<(), EngineError> {
+    fn run_mtp_moe(&mut self, model: &mut CompiledEngine, m: usize) -> Result<(), EngineError> {
+        let h = model.mtp_host();
+        let mut ws = h.ws;
+        ws.d_xhc = self.s.d.x_hc;
         let Some(host) = self.w.host_experts.as_ref() else {
             let (pa, dm) = (
                 self.s.d.batch_routed_pack.addr(),
                 self.s.d.batch_meta.addr(),
             );
-            // MTP writes directly into `ws.moe_out` (`residual_add: None`, `fuse_hc: false`) before HC inject.
-            return self.with_mtp_ctx(model, |ctx, list| {
-                dispatch_resident_flash_moe(
-                    ctx,
-                    list,
-                    &self.w.layer,
-                    (0, m),
-                    Some((pa, dm)),
-                    (0, 0),
-                    (false, false),
-                )
-                .map(|_| ())
-            });
+            // MTP writes directly into `ws.d_moe_out` (`residual_add: None`, `fuse_hc: false`) before HC inject.
+            return dispatch_resident_dhc_moe(
+                (h.catalog, &self.cfg, &self.w.weight_arena, h.ws_arena, &ws),
+                h.runtime.compute()?,
+                &self.w.layer.mlp_hc,
+                &self.w.layer.moe,
+                ((self.w.moe_quants[0], self.w.moe_quants[1]), None, 0.0, 0),
+                (0, m, self.w.d_slot_table.addr()),
+                Some((pa, dm)),
+                (0, 0),
+                (false, false),
+            )
+            .map(|_| ());
         };
         let step = make_packed_step(
             &self.cfg,
-            &model.ws,
-            (self.w.moe_quants[0], self.w.moe_quants[1]),
-            None,
+            &ws,
+            ((self.w.moe_quants[0], self.w.moe_quants[1]), None),
             (1.0, self.cfg.moe.num_experts_per_tok as i32),
-            &self.w.layer,
+            (&self.w.layer.mlp_hc, &self.w.layer.moe),
             (0, m, false),
         );
         let mut gpu = MoeGpuCtx {
             weight_arena: &mut self.w.weight_arena,
-            ws_arena: &mut model.workspace_arena,
-            runtime: &mut model.runtime,
-            catalog: &model.catalog,
+            ws_arena: h.ws_arena,
+            runtime: h.runtime,
+            catalog: h.catalog,
         };
         let pack = (
             &self.s.arena,
@@ -681,18 +652,14 @@ impl Qwen4MtpRunner {
             self.s.d.batch_meta,
             &mut self.s.h_batch_routed_pack,
         );
-        model.moe.exec_external_cold_packed(
-            &step,
-            &mut gpu,
-            self.w.d_slot_table.addr(),
-            pack,
-            host,
-        )?;
-        let env = (&model.catalog, self.cfg.hidden_size as usize, &model.ws);
+        h.moe
+            .ok_or_else(|| EngineError::Runtime("missing MoeExecutor for MTP offload".into()))?
+            .exec_external_cold_packed(&step, &mut gpu, self.w.d_slot_table.addr(), pack, host)?;
         dispatch_inject_moe_residual(
-            env,
-            model.runtime.compute()?,
-            &self.w.layer,
+            (h.catalog, self.cfg.hidden_size as usize, &ws),
+            h.runtime.compute()?,
+            &self.w.layer.mlp_hc,
+            &self.w.layer.moe,
             (m, true, false, false),
         )
     }

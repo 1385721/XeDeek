@@ -453,7 +453,8 @@ pub(super) fn load_paged_parts(
         None => (0, None, None),
     };
     let mut hl = Vec::with_capacity(meta.num_moe_layers);
-    let arena = DeviceArena::for_device_with_class(lc.ctx, MemoryClass::StreamingWeight);
+    // Keep dual-phase prefill+decode weights L3-cacheable (`PAT=0 WB + 2 MiB`) for prefill broadcast.
+    let arena = DeviceArena::for_device_with_class(lc.ctx, MemoryClass::L3ResidentState);
     let tp = run_two_pass(lc.ctx, list, arena, Some(lc.src), lc.fp8_block, |p| {
         let nl = lc.plan.layers.len();
         let (mut nw, mut ls, mut gs, mut ms) =
@@ -575,7 +576,10 @@ pub(super) fn load_paged_parts(
         weight_arena: tp.arena, norm_weights: norm_weights, layers: layers, lm_head: Some(lm_head),
         embed_tokens_f16: embed, kv_store: CompiledKvStore::Paged(Box::new(kv)), static_bufs: rope_bufs,
         nvfp4_seq: nvfp4_seq, qkv_rows: cfg.qkv_dim() as usize, ws_flags: Some(fl), attn_res: None,
-        wide_conns: Vec::new(), wide_readout_w: DevSlice::null(), mtp: None,
+        wide_conns: Vec::new(), wide_readout_w: DevSlice::null(),
+        dhc_hc: Vec::new(), dhc_final: super::super::DhcFinalWeights::default(),
+        dhc_ws: None, ple: None, prefill_plan: crate::kv::PrefillPlan::Chunked(lc.chunk_m),
+        step_bytes: None, batch_scratch: None, mtp: None,
         moe_exec: moe_exec, hot_order_path: hot_order_path, weight_label: weight_label,
         hf_fingerprint: hf_fp, nvme_fp: nvme_fp, nvme_stage_bytes: nvme_stage_bytes, vram_cap_bytes: vram_cap_bytes))
 }
