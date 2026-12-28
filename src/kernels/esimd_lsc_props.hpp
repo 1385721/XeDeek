@@ -113,4 +113,19 @@ inline constexpr esimd::properties kStoreWb32{
     esimd::cache_hint_L2<esimd::cache_hint::write_back>,
 };
 
+// Uncached-L2 streaming stores: L1 streaming, L2 uncached (direct coherent PCIe D2H SYSMEM writes).
+// Uses L1 streaming rather than L1 uncached because DG2 IGC `-LSCFenceWA` injects a per-thread
+// tile-scoped `send.ugm` fence at EOT for L1-bypassing (`uc`/`wt`) stores (~+89 us/iter stall),
+// while `st.uc` still bypasses L3 completely with zero EOT tile fences.
+inline constexpr esimd::properties kStoreUncached4{
+    esimd::alignment<4>,
+    esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+    esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+};
+inline constexpr esimd::properties kStoreUncached16{
+    esimd::alignment<16>,
+    esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+    esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+};
+
 }  // namespace xedeek::esimd_lsc
