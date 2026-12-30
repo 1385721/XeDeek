@@ -242,7 +242,13 @@ impl TensorCatalog {
         let info = self
             .get(&format!("{base}.weight"))
             .or_else(|| self.get(base))?;
-        if info.dtype == "F8_E4M3" || self.has_key(&format!("{base}.weight_scale_inv")) {
+        if info.dtype == "F8_E4M3" {
+            if self.get(&ws).is_some_and(|s| s.dtype == "U8") {
+                return Some(ProbedQuant::PreQuant(TensorDType::Mxfp8G32));
+            }
+            return Some(ProbedQuant::Fp8Source);
+        }
+        if self.has_key(&format!("{base}.weight_scale_inv")) {
             return Some(ProbedQuant::Fp8Source);
         }
         if matches!(info.dtype.as_str(), "BF16" | "F16" | "F32") {
@@ -670,7 +676,9 @@ fn probe_channel_mixer(
         let shared_inter = probe_shared_inter(catalog, lp, tcfg, moe_intermediate_size);
         return Ok(ChannelMixerSpec::SparseMoe {
             num_experts,
-            top_k: tcfg.num_experts_per_tok.unwrap_or(2).min(num_experts),
+            top_k: super::manifest::raw_top_k(tcfg)
+                .unwrap_or(2)
+                .min(num_experts),
             moe_intermediate_size,
             gu_dtype,
             dn_dtype,
@@ -857,6 +865,7 @@ fn probe_model_quant(
             .map_or(TensorDType::Q8_0, |q| q.resolve_dtype(TensorDType::Q8_0)),
         default_linear: match linear_probe {
             Some(ProbedQuant::PreQuant(TensorDType::Nvfp4G16)) => WeightQuant::Nvfp4G16,
+            Some(ProbedQuant::PreQuant(TensorDType::Mxfp8G32)) => WeightQuant::Mxfp8G32,
             Some(ProbedQuant::PreQuant(TensorDType::Q8_0)) => WeightQuant::Q8G128,
             _ => WeightQuant::W4A16G128,
         },
