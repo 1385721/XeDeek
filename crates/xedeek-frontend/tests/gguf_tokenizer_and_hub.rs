@@ -10,7 +10,7 @@ use std::path::Path;
 use gguf_synth::GgufBuilder;
 use serde_json::json;
 use xedeek_core::TensorDType;
-use xedeek_frontend::tokenizer::{ChatProtocol, ModelTokenizer};
+use xedeek_frontend::tokenizer::{ChatProtocol, ChatStreamParser, ModelTokenizer};
 use xedeek_model_io::{
     byte_level_char, inspect_model_path, select_gguf_repo_files, CheckpointSource, GgufArray,
     GgufLoader, GgufValue, RepoFileEntry,
@@ -353,6 +353,51 @@ fn glm4_gguf_preset_and_gmask_sop_register_user_and_observation_eog_stops() {
     let non_glm_tok =
         ModelTokenizer::from_gguf(&GgufLoader::open(&non_glm_path).unwrap(), None).unwrap();
     assert_eq!(non_glm_tok.generation().eos_token_ids, vec![256]);
+}
+
+#[test]
+fn gguf_minicpm5_pre_tokenizer_and_multi_eos_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("minicpm5_tok.gguf");
+    write_controls_gpt2_gguf(
+        &path,
+        "minicpm5_moe",
+        "minicpm5",
+        &[
+            "<s>",
+            "</s>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<function",
+            "</function>",
+            "<param",
+            "</param>",
+        ],
+        Some(256),
+        257,
+        Some("{{ bos_token }}{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"),
+    );
+    let tok = ModelTokenizer::from_gguf(&GgufLoader::open(&path).unwrap(), None).unwrap();
+    assert_eq!(tok.chat_protocol(), Some(ChatProtocol::Jinja));
+    assert_eq!(tok.generation().primary(), 257);
+    assert_eq!(tok.generation().eos_token_ids, vec![257, 259]);
+    let ids = tok.bpe().encode_ordinary("Hi 12345").unwrap();
+    assert_eq!(tok.bpe().decode(&ids, false).unwrap(), "Hi 12345");
+    // Control XML tool tags (`<function`, `<param`, `</param>`, `</function>`) must survive
+    // chat detokenization so `ChatStreamParser` extracts structured tool calls.
+    let call_xml = "<function name=\"get_vault_passcode\"><param name=\"vault_id\">ARC-770-VAULT</param></function>";
+    let call_ids = tok.encode_text(call_xml).unwrap();
+    let mut detok = tok.detokenizer(true);
+    let mut parser = ChatStreamParser::new(ChatProtocol::Jinja, false, true).with_id_prefix("cpm");
+    let decoded = detok.push(&call_ids).unwrap() + &detok.flush().unwrap();
+    assert_eq!(decoded, call_xml);
+    let out = parser.push(&decoded);
+    assert_eq!(out.tool_calls.len(), 1);
+    assert_eq!(out.tool_calls[0].name, "get_vault_passcode");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out.tool_calls[0].arguments).unwrap(),
+        json!({"vault_id": "ARC-770-VAULT"})
+    );
 }
 
 fn write_synth_llama_spm_gguf(path: &Path) {
