@@ -73,7 +73,8 @@ const STAGED_CCS_H2D_IOH_RESERVE: usize = 1024;
 const INLINE_CCS_COPY_MAX_BYTES: usize = 256;
 /// Maximum 4B-aligned D2H transfer routed through `launch_xe_copy_d2h_uc` (L1/L2 uncached
 /// LSC stores directly to coherent PCIe Host SYSMEM, avoiding both serial `MI_COPY_MEM_MEM`
-/// and 16 MiB L3 `flush_llc`).
+/// and 16 MiB L3 `flush_llc`). Larger D2H transfers (e.g. `2-8 MiB` LBL chunks) stay on
+/// L3 write-combining `CaptureAuxSlice` (~12 GB/s vs ~1 GB/s uncached `st.uc`).
 pub(crate) const CCS_D2H_UC_MAX_BYTES: usize = 16 * 1024;
 /// DWords copied per hardware thread in `launch_xe_copy_d2h_uc` (`64 DW = 256 B`).
 const CCS_D2H_UC_DWORDS_PER_THREAD: usize = 64;
