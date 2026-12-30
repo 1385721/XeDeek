@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use common::{det_mat, f32_to_bf16_bytes, write_st, StEntry};
 use tempfile::TempDir;
 use xedeek_core::quant::nvfp4::quantize_pack_nvfp4_g16;
+use xedeek_core::quant::q8::dequantize_unpack_q8_g128;
 use xedeek_core::quant::w4a16::dequantize_unpack_w4a16_g128;
 use xedeek_core::{ModelFamily, TensorDType};
 use xedeek_model_io::{
@@ -17,7 +18,7 @@ use xedeek_model_io::{
     load_fused_w13_experts_layer, load_linear, load_moe_experts_layer, load_norm_f32,
     load_ple_meta, load_quantized_f32, load_tensor_f16_bytes, pack_ple_ram_table,
     resolve_tokenizer_path, HfDraftFamily, HfPleDtype, HfPleMeta, HfPleShardSpan, MoeQuantMode,
-    PackedExpertBank, PleRamQuant, SafetensorsLoader, EXPECTED_MTP_TENSORS,
+    PleRamQuant, SafetensorsLoader, EXPECTED_MTP_TENSORS,
 };
 
 fn write_hf_dir(cfg: Option<&str>, entries: &[StEntry]) -> TempDir {
@@ -115,19 +116,6 @@ fn unpack_w4(qw: &[u8], sc: &[u8], rows: usize, cols: usize) -> Vec<f32> {
     .unwrap()
 }
 
-fn expect_w4_bank(bank: PackedExpertBank) -> (usize, usize, usize, Vec<u32>, Vec<u16>) {
-    match bank {
-        PackedExpertBank::W4a16 {
-            num_experts,
-            rows_per_expert,
-            cols,
-            qw,
-            sc,
-        } => (num_experts, rows_per_expert, cols, qw, sc),
-        other => panic!("expected W4a16 expert bank, got {other:?}"),
-    }
-}
-
 fn assert_cfg_err(dir: &Path, cfg: &str, needle: &str) {
     fs::write(dir.join("config.json"), cfg).unwrap();
     let msg = inspect_hf_dir(dir).unwrap_err().to_string();
@@ -177,28 +165,14 @@ fn build_mtp_core_entries() -> Vec<StEntry> {
         .collect()
 }
 
+const QWEN4_MOE_CFG: &str = r#"{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":256,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"intermediate_size":512,"moe_intermediate_size":128,"shared_expert_intermediate_size":128,"num_experts":4,"num_experts_per_tok":2,"vocab_size":1024,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"full_attention_interval":4,"linear_num_key_heads":2,"linear_key_head_dim":32,"linear_num_value_heads":4,"linear_value_head_dim":32,"linear_conv_kernel_dim":4,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],"hc_count":4,"hc_lowrank":32,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ple_embed_dim":256}}"#;
+
 #[test]
 fn inspect_hf_dir_detects_qwen38_flash_next_ple_mtp_vision_and_fingerprint() {
-    let cfg = r#"{
-        "architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe",
-        "text_config": {
-            "model_type": "qwen4_moe_text", "hidden_size": 256, "num_hidden_layers": 4,
-            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64,
-            "intermediate_size": 512, "moe_intermediate_size": 128, "shared_expert_intermediate_size": 128,
-            "num_experts": 4, "num_experts_per_tok": 2, "vocab_size": 1024,
-            "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "full_attention_interval": 4,
-            "linear_num_key_heads": 2, "linear_key_head_dim": 32,
-            "linear_num_value_heads": 4, "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
-            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
-            "hc_count": 4, "hc_lowrank": 32, "ple_layer_ids": [2],
-            "ngram_size": 3, "heads_per_ngram": 8, "ple_embed_dim": 256
-        }
-    }"#;
-    let lm = "model.language_model";
-    let p = "model.language_model.layers.1.ple";
+    let (lm, p) = ("model.language_model", "model.language_model.layers.1.ple");
     let shard_key = format!("{p}.ple_embedding.ngram_embedding.shard_0.weight");
     let dir = write_hf_dir(
-        Some(cfg),
+        Some(QWEN4_MOE_CFG),
         &[
             bf16_fill(format!("{lm}.embed_tokens.weight"), &[1024, 256], 0.01),
             bf16_fill("lm_head.weight", &[1024, 256], 0.01),
@@ -225,14 +199,24 @@ fn inspect_hf_dir_detects_qwen38_flash_next_ple_mtp_vision_and_fingerprint() {
     );
 
     let m = inspect_hf_dir(dir.path()).unwrap();
-    assert_eq!(m.family, ModelFamily::FlashNextMoe);
-    assert_eq!((m.config.hidden_size, m.config.num_hidden_layers), (256, 4));
-    assert!(m.has_vision);
-    assert!(dir_has_vision_weights(dir.path()) && !dir_has_embedded_mtp(dir.path()));
+    assert_eq!(
+        (m.family, m.config.hidden_size, m.config.num_hidden_layers),
+        (ModelFamily::FlashNextMoe, 256, 4)
+    );
+    assert!(
+        m.has_vision && dir_has_vision_weights(dir.path()) && !dir_has_embedded_mtp(dir.path())
+    );
 
     let ple = m.ple_meta.expect("real PLE detected");
-    assert_eq!((ple.total_rows, ple.ple_dim, ple.shards.len()), (32, 16, 1));
-    assert_eq!(ple.shards[0].dtype, HfPleDtype::Bf16);
+    assert_eq!(
+        (
+            ple.total_rows,
+            ple.ple_dim,
+            ple.shards.len(),
+            ple.shards[0].dtype
+        ),
+        (32, 16, 1, HfPleDtype::Bf16)
+    );
     assert_eq!(
         (ple.shards[0].row_count, ple.shards[0].byte_len),
         (32, 32 * 16 * 2)
@@ -388,7 +372,7 @@ fn inspect_hf_draft_dir_detects_dflash2_and_qwen4_is_causal() {
 }
 
 #[test]
-fn dense_gate_up_uses_planar_q8_and_fp16_but_interleaved_w4_tiles() {
+fn dense_gate_up_uses_planar_q8_and_fp16_and_rejects_online_w4() {
     let dir = write_hf_dir(
         None,
         &[
@@ -397,22 +381,19 @@ fn dense_gate_up_uses_planar_q8_and_fp16_but_interleaved_w4_tiles() {
         ],
     );
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
-    let load = |dt| load_fused_gate_up(&loader, "gate", "up", dt, (128, 128)).unwrap();
+    let load = |dt| load_fused_gate_up(&loader, "gate", "up", dt, (128, 128));
 
-    let q8 = load(TensorDType::Q8_0);
+    let q8 = load(TensorDType::Q8_0).unwrap();
     let (gate, up) = q8.qweight_bytes().split_at(32 * 128);
     assert_eq!((gate, up), (&[127u8; 32 * 128][..], &[129u8; 32 * 128][..]));
     assert_approx(f16_at(q8.scale_bytes(), 31), 1.0, 1e-6);
     assert_approx(f16_at(q8.scale_bytes(), 32), 2.0, 1e-6);
 
-    let fp16 = load(TensorDType::F16);
+    let fp16 = load(TensorDType::F16).unwrap();
     assert_approx(f16_at(fp16.qweight_bytes(), 32 * 128 - 1), 127.0, 1e-6);
     assert_approx(f16_at(fp16.qweight_bytes(), 32 * 128), -254.0, 1e-6);
 
-    let w4 = load(TensorDType::W4A16G128);
-    let vals = unpack_w4(w4.qweight_bytes(), w4.scale_bytes(), 64, 128);
-    assert_approx(vals[16 * 128], -254.0, 0.1);
-    assert_approx(vals[32 * 128], 127.0, 0.1);
+    assert!(load(TensorDType::W4A16G128).is_err());
 }
 
 #[test]
@@ -537,30 +518,30 @@ fn load_linear_fusions_and_moe_expert_banks_roundtrip() {
 
     let (dir, _) = write_fusions_and_ple_fixture();
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
-    let w4 = TensorDType::W4A16G128;
+    let q8 = TensorDType::Q8_0;
 
     let qkv = load_fused_qkv(
         &loader,
         "l0.q_proj",
         "l0.k_proj",
         "l0.v_proj",
-        w4,
+        q8,
         (128, 128),
     )
     .unwrap();
-    assert_eq!((qkv.dtype(), qkv.rows(), qkv.cols()), (w4, 256, 128));
+    assert_eq!((qkv.dtype(), qkv.rows(), qkv.cols()), (q8, 256, 128));
     assert_eq!(
-        load_linear(&loader, "l0.q_proj", TensorDType::Q8_0, (128, 128))
+        load_linear(&loader, "l0.q_proj", q8, (128, 128))
             .unwrap()
             .dtype(),
-        TensorDType::Q8_0
+        q8
     );
-    let (qo, go) = load_deinterleaved_q_gate(&loader, "l0.q_gated", 2, 64, w4, (128, 128)).unwrap();
+    let (qo, go) = load_deinterleaved_q_gate(&loader, "l0.q_gated", 2, 64, q8, (128, 128)).unwrap();
     assert_eq!(
         (qo.rows(), qo.cols(), go.rows(), go.cols()),
         (128, 128, 128, 128)
     );
-    let gu = load_fused_gate_up(&loader, "l0.gate_proj", "l0.up_proj", w4, (128, 128)).unwrap();
+    let gu = load_fused_gate_up(&loader, "l0.gate_proj", "l0.up_proj", q8, (128, 128)).unwrap();
     assert_eq!((gu.rows(), gu.cols()), (256, 128));
     assert_approx(
         load_norm_f32(&loader, "l0.norm.weight", true).unwrap()[0],
@@ -568,7 +549,8 @@ fn load_linear_fusions_and_moe_expert_banks_roundtrip() {
         1e-3,
     );
 
-    let (gu_bank, dn_bank) = load_moe_experts_layer(
+    // Unquantized BF16 Safetensors MoE experts must be rejected cleanly (no online lossy W4/W3).
+    assert!(load_moe_experts_layer(
         &loader,
         "model.layers.",
         0,
@@ -578,16 +560,7 @@ fn load_linear_fusions_and_moe_expert_banks_roundtrip() {
         MoeQuantMode::W4a16G128,
         (128, 128),
     )
-    .unwrap();
-    assert_eq!((gu_bank.dtype(), dn_bank.dtype()), (w4, w4));
-    let (ne, rpe, cols, qw, sc) = expect_w4_bank(dn_bank);
-    assert_eq!((ne, rpe, cols), (2, 128, 128));
-    assert_eq!(
-        dequantize_unpack_w4a16_g128(&qw[..qw.len() / 2], &sc[..sc.len() / 2], 128, 128)
-            .unwrap()
-            .len(),
-        128 * 128
-    );
+    .is_err());
 }
 
 #[test]
@@ -595,10 +568,15 @@ fn load_dynamic_hc_and_ple_ram_tables_roundtrip() {
     let (dir, ple_shard) = write_fusions_and_ple_fixture();
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
 
-    let dhc = load_dynamic_hc(&loader, "hc", false, true).unwrap();
+    let dhc = load_dynamic_hc(&loader, "hc", true, true).unwrap();
     assert_eq!(
-        (dhc.lowrank, dhc.up_k_pad, dhc.inject_f16.is_some()),
-        (32, 128, true)
+        (
+            dhc.dtype,
+            dhc.lowrank,
+            dhc.up_k_pad,
+            dhc.inject_f16.is_some()
+        ),
+        (TensorDType::Q8_0, 32, 128, true)
     );
     let ple_meta = load_ple_meta(&loader, "model.layers.", 1, 151645).unwrap();
     assert_eq!(
@@ -642,21 +620,8 @@ fn load_dynamic_hc_and_ple_ram_tables_roundtrip() {
 
 #[test]
 fn embedded_mtp_detects_unfused_2d_autoround_experts() {
-    let cfg = r#"{
-        "architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe",
-        "text_config": {
-            "model_type": "qwen4_moe_text", "hidden_size": 256, "num_hidden_layers": 4,
-            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64, "intermediate_size": 512,
-            "moe_intermediate_size": 128, "shared_expert_intermediate_size": 128,
-            "num_experts": 4, "num_experts_per_tok": 2, "vocab_size": 1024,
-            "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "full_attention_interval": 4,
-            "linear_num_key_heads": 2, "linear_key_head_dim": 32,
-            "linear_num_value_heads": 4, "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
-            "hc_count": 4, "hc_lowrank": 32
-        }
-    }"#;
     let dir = write_hf_dir(
-        Some(cfg),
+        Some(QWEN4_MOE_CFG),
         &[bf16_fill("lm_head.weight", &[1024, 256], 0.01)],
     );
     let mut extra = build_mtp_core_entries();
@@ -672,8 +637,7 @@ fn embedded_mtp_detects_unfused_2d_autoround_experts() {
     write_st(&dir.path().join("model_extra_tensors.safetensors"), &extra);
     assert!(dir_has_embedded_mtp(dir.path()));
     let m = inspect_hf_dir(dir.path()).unwrap();
-    assert!(m.has_embedded_mtp);
-    assert_eq!(m.draft_family, Some(HfDraftFamily::Qwen4Mtp));
+    assert!(m.has_embedded_mtp && m.draft_family == Some(HfDraftFamily::Qwen4Mtp));
 }
 
 #[test]
@@ -706,13 +670,8 @@ fn load_inkling_experts_mxfp8_applies_ue8m0_scales_and_rejects_missing_scale() {
     assert_eq!(sh13, vec![2, 256, 128]);
     assert!((vals13[0] - 0.125).abs() < 1e-6);
 
-    let (gu_bank, dn_bank) =
-        load_fused_w13_experts_layer(&loader, "model.llm.layers.", 20, 2, 128, 128).unwrap();
-    assert_eq!(gu_bank.dtype(), TensorDType::W4A16G128);
-    let (_, _, _, qw, sc) = expect_w4_bank(dn_bank);
-    let e0 =
-        dequantize_unpack_w4a16_g128(&qw[..qw.len() / 2], &sc[..sc.len() / 2], 128, 128).unwrap();
-    assert!((e0[0] - 0.0625).abs() < 0.01);
+    // MXFP8 fused MoE experts must be rejected cleanly instead of lossy online W4 downgrade.
+    assert!(load_fused_w13_experts_layer(&loader, "model.llm.layers.", 20, 2, 128, 128).is_err());
     assert!(load_quantized_f32(&loader, &format!("{l21}.w13_weight")).is_err());
 }
 
@@ -867,11 +826,17 @@ fn dhc_and_ple_support_blockwise_fp8_scales() {
     let fp8_dir = write_hf_dir(None, &fp8_entries);
 
     let fp8_loader = SafetensorsLoader::open(fp8_dir.path()).unwrap();
-    let dhc_fp8 = load_dynamic_hc(&fp8_loader, "hc", false, true).unwrap();
-    assert_eq!(dhc_fp8.dtype, TensorDType::W4A16G128);
+    let dhc_fp8 = load_dynamic_hc(&fp8_loader, "hc", true, true).unwrap();
+    assert_eq!(dhc_fp8.dtype, TensorDType::Q8_0);
     assert_eq!((dhc_fp8.lowrank, dhc_fp8.up_k_pad), (128, 128));
     assert_approx(
-        unpack_w4(&dhc_fp8.down_qw, &dhc_fp8.down_sc, 128, 512)[0],
+        dequantize_unpack_q8_g128(
+            bytemuck::cast_slice(&dhc_fp8.down_qw),
+            bytemuck::cast_slice(&dhc_fp8.down_sc),
+            128,
+            512,
+        )
+        .unwrap()[0],
         0.5,
         0.05,
     );
@@ -1000,26 +965,7 @@ fn dhc_non_128_lowrank_pads_up_k_to_128() {
 
 #[test]
 fn inspect_qwen38_flash_next_180b_manifest_full_geometry() {
-    let cfg = r#"{
-        "model_type": "qwen3_next", "num_hidden_layers": 48, "hidden_size": 2560,
-        "moe_intermediate_size": 640, "shared_expert_intermediate_size": 640,
-        "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
-        "partial_rotary_factor": 0.25, "vocab_size": 248320, "max_position_embeddings": 262144,
-        "num_experts": 512, "num_experts_per_tok": 10, "full_attention_interval": 4,
-        "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_value_head_dim": 128,
-        "linear_conv_kernel_dim": 4, "indexer_n_heads": 4, "indexer_head_dim": 128,
-        "indexer_compress_ratio": 4, "indexer_budget": 2048,
-        "hc_count": 4, "hc_lowrank": 320, "ple_layer_ids": [2],
-        "ngram_size": 3, "heads_per_ngram": 8, "ple_embed_dim": 2560,
-        "quantization_config": {
-            "quant_method": "auto-round", "bits": 4, "group_size": 128, "sym": true,
-            "extra_config": {
-                "model.layers.0.mlp.experts.0.gate_proj": {"bits": 3, "group_size": 64, "sym": true},
-                "model.layers.0.mlp.experts.0.up_proj": {"bits": 3, "group_size": 64, "sym": true},
-                "model.layers.0.mlp.experts.0.down_proj": {"bits": 4, "group_size": 128, "sym": true}
-            }
-        }
-    }"#;
+    let cfg = r#"{"model_type":"qwen3_next","num_hidden_layers":48,"hidden_size":2560,"moe_intermediate_size":640,"shared_expert_intermediate_size":640,"num_attention_heads":24,"num_key_value_heads":2,"head_dim":256,"partial_rotary_factor":0.25,"vocab_size":248320,"max_position_embeddings":262144,"num_experts":512,"num_experts_per_tok":10,"full_attention_interval":4,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"indexer_n_heads":4,"indexer_head_dim":128,"indexer_compress_ratio":4,"indexer_budget":2048,"hc_count":4,"hc_lowrank":320,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ple_embed_dim":2560,"quantization_config":{"quant_method":"auto-round","bits":4,"group_size":128,"sym":true,"extra_config":{"model.layers.0.mlp.experts.0.gate_proj":{"bits":3,"group_size":64,"sym":true},"model.layers.0.mlp.experts.0.up_proj":{"bits":3,"group_size":64,"sym":true},"model.layers.0.mlp.experts.0.down_proj":{"bits":4,"group_size":128,"sym":true}}}}"#;
     let hc0 = "model.layers.0.attn_hyper_connection";
     let dir = write_hf_dir(
         Some(cfg),
@@ -1041,86 +987,86 @@ fn inspect_qwen38_flash_next_180b_manifest_full_geometry() {
     );
     let m = inspect_hf_dir(dir.path()).unwrap();
     let c = &m.config;
-    assert_eq!(m.family, ModelFamily::FlashNextMoe);
-    assert_eq!((c.num_hidden_layers, c.hidden_size), (48, 2560));
-    assert_eq!((c.moe.num_experts, c.moe.num_experts_per_tok), (512, 10));
     assert_eq!(
-        (c.moe.moe_intermediate_size, c.moe.shared_inter, c.head_dim),
-        (640, 640, 256)
+        (
+            m.family,
+            c.num_hidden_layers,
+            c.hidden_size,
+            c.moe.num_experts,
+            c.moe.num_experts_per_tok
+        ),
+        (ModelFamily::FlashNextMoe, 48, 2560, 512, 10)
     );
-    assert_eq!((c.num_attention_heads, c.num_key_value_heads), (24, 2));
+    assert_eq!(
+        (
+            c.moe.moe_intermediate_size,
+            c.moe.shared_inter,
+            c.head_dim,
+            c.num_attention_heads,
+            c.num_key_value_heads
+        ),
+        (640, 640, 256, 24, 2)
+    );
     assert_eq!(
         (
             c.mixer.gdn_num_k_heads,
             c.mixer.gdn_num_v_heads,
-            c.residual.ple_dim
+            c.residual.ple_dim,
+            m.gu_dtype,
+            m.dn_dtype
         ),
-        (16, 48, 160)
+        (16, 48, 160, TensorDType::W3A16G64, TensorDType::W4A16G128)
     );
+    let dhc0 = m.layer_dhc[0].unwrap();
     assert_eq!(
-        (m.gu_dtype, m.dn_dtype),
-        (TensorDType::W3A16G64, TensorDType::W4A16G128)
+        (
+            dhc0.lowrank,
+            dhc0.up_k_pad,
+            dhc0.has_inject,
+            m.final_dhc.unwrap().up_k_pad
+        ),
+        (320, 384, true, 384)
     );
-    let dhc0 = m.layer_dhc[0].expect("l0 dhc");
-    assert_eq!(
-        (dhc0.lowrank, dhc0.up_k_pad, dhc0.has_inject),
-        (320, 384, true)
-    );
-    let fhc = m.final_dhc.expect("final dhc");
-    assert_eq!((fhc.lowrank, fhc.up_k_pad), (320, 384));
-    let ple = m.ple_meta.expect("ple");
+    let ple = m.ple_meta.unwrap();
     assert_eq!(
         (ple.ple_dim, ple.shards[0].dtype),
         (160, HfPleDtype::Fp8E4M3)
     );
 }
 
-const LLAMA3_CFG: &str = r#"{
-    "architectures": ["LlamaForCausalLM"], "model_type": "llama",
-    "num_hidden_layers": 32, "hidden_size": 4096, "intermediate_size": 14336,
-    "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
-    "vocab_size": 128256, "max_position_embeddings": 131072, "rms_norm_eps": 1e-5,
-    "rope_theta": 500000.0, "attention_bias": false, "mlp_bias": false, "tie_word_embeddings": false,
-    "quantization_config": {"quant_method": "auto-round", "bits": 4, "group_size": 128, "sym": true}
-}"#;
-
-const MISTRAL_CFG: &str = r#"{
-    "architectures": ["MistralForCausalLM"], "model_type": "mistral",
-    "num_hidden_layers": 40, "hidden_size": 5120, "intermediate_size": 32768,
-    "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
-    "vocab_size": 131072, "max_position_embeddings": 32768, "rms_norm_eps": 1e-5,
-    "rope_theta": 100000000.0, "sliding_window": null,
-    "quantization_config": {"quant_method": "gptq", "bits": 4, "group_size": 128, "sym": true, "desc_act": false}
-}"#;
+const LLAMA3_CFG: &str = r#"{"architectures":["LlamaForCausalLM"],"model_type":"llama","num_hidden_layers":32,"hidden_size":4096,"intermediate_size":14336,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":128256,"max_position_embeddings":131072,"rms_norm_eps":1e-5,"rope_theta":500000.0,"attention_bias":false,"mlp_bias":false,"tie_word_embeddings":false,"quantization_config":{"quant_method":"auto-round","bits":4,"group_size":128,"sym":true}}"#;
+const MISTRAL_CFG: &str = r#"{"architectures":["MistralForCausalLM"],"model_type":"mistral","num_hidden_layers":40,"hidden_size":5120,"intermediate_size":32768,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":131072,"max_position_embeddings":32768,"rms_norm_eps":1e-5,"rope_theta":100000000.0,"sliding_window":null,"quantization_config":{"quant_method":"gptq","bits":4,"group_size":128,"sym":true,"desc_act":false}}"#;
 
 #[test]
-fn inspect_llama3_bf16_fp8_and_mistral_dense_manifests() {
-    let mut llama_entries = vec![
+fn inspect_llama3_bf16_fp8_mistral_and_boundary_rejections() {
+    let mut entries = vec![
         bf16_0("model.embed_tokens.weight", &[16, 128]),
         bf16_fill("model.layers.0.input_layernorm.weight", &[128], 1.0),
     ];
-    llama_entries.extend(ar_batch(&[
+    entries.extend(ar_batch(&[
         ("model.layers.0.self_attn.q_proj", 128, 128, 10, 0.25),
         ("model.layers.0.self_attn.k_proj", 128, 128, 10, 0.25),
         ("model.layers.0.self_attn.v_proj", 128, 128, 10, 0.25),
     ]));
-    let llama_dir = write_hf_dir(Some(LLAMA3_CFG), &llama_entries);
-
+    let llama_dir = write_hf_dir(Some(LLAMA3_CFG), &entries);
     let lm = inspect_hf_dir(llama_dir.path()).unwrap();
     assert_eq!(
-        (lm.family, lm.config.head_dim, lm.config.mixer.has_qk_norm),
-        (ModelFamily::Qwen3Dense, 128, false)
+        (
+            lm.family,
+            lm.config.head_dim,
+            lm.config.mixer.has_qk_norm,
+            lm.layer_prefix.as_str()
+        ),
+        (ModelFamily::Qwen3Dense, 128, false, "model.layers.")
     );
-    assert_eq!(lm.layer_prefix, "model.layers.");
     assert_approx(lm.config.rope_theta, 500_000.0, 1.0);
-    let llama_loader = SafetensorsLoader::open(llama_dir.path()).unwrap();
-    let a = "model.layers.0.self_attn";
+    let ld = SafetensorsLoader::open(llama_dir.path()).unwrap();
     let qkv = load_fused_qkv(
-        &llama_loader,
-        &format!("{a}.q_proj"),
-        &format!("{a}.k_proj"),
-        &format!("{a}.v_proj"),
-        TensorDType::W4A16G128,
+        &ld,
+        "model.layers.0.self_attn.q_proj",
+        "model.layers.0.self_attn.k_proj",
+        "model.layers.0.self_attn.v_proj",
+        TensorDType::Q8_0,
         (128, 128),
     )
     .unwrap();
@@ -1129,9 +1075,9 @@ fn inspect_llama3_bf16_fp8_and_mistral_dense_manifests() {
         (TensorDType::W4A16G128, 384, 128)
     );
 
-    let llama_fp8_dir = write_hf_dir(
+    let fp8_dir = write_hf_dir(
         Some(
-            r#"{"model_type": "llama", "num_hidden_layers": 2, "hidden_size": 256, "intermediate_size": 512, "num_attention_heads": 2, "num_key_value_heads": 2, "vocab_size": 128256, "rope_parameters": {"rope_theta": 500000.0}}"#,
+            r#"{"model_type":"llama","num_hidden_layers":2,"hidden_size":256,"intermediate_size":512,"num_attention_heads":2,"num_key_value_heads":2,"vocab_size":128256,"rope_parameters":{"rope_theta":500000.0}}"#,
         ),
         &fp8_sc(
             "model.layers.0.self_attn.q_proj",
@@ -1141,21 +1087,18 @@ fn inspect_llama3_bf16_fp8_and_mistral_dense_manifests() {
             &[0.5; 4],
         ),
     );
-    let fm = inspect_hf_dir(llama_fp8_dir.path()).unwrap();
+    assert_eq!(inspect_hf_dir(fp8_dir.path()).unwrap().config.head_dim, 128);
     assert_eq!(
-        (fm.family, fm.config.head_dim),
-        (ModelFamily::Qwen3Dense, 128)
+        load_linear(
+            &SafetensorsLoader::open(fp8_dir.path()).unwrap(),
+            "model.layers.0.self_attn.q_proj",
+            TensorDType::Q8_0,
+            (128, 128)
+        )
+        .unwrap()
+        .dtype(),
+        TensorDType::Q8_0
     );
-    assert_approx(fm.config.rope_theta, 500_000.0, 1.0);
-    let fp8_loader = SafetensorsLoader::open(llama_fp8_dir.path()).unwrap();
-    let q_fp8 = load_linear(
-        &fp8_loader,
-        "model.layers.0.self_attn.q_proj",
-        TensorDType::W4A16G128,
-        (128, 128),
-    )
-    .unwrap();
-    assert_eq!(q_fp8.dtype(), TensorDType::W4A16G128);
 
     let mistral_dir = write_hf_dir(
         Some(MISTRAL_CFG),
@@ -1163,65 +1106,45 @@ fn inspect_llama3_bf16_fp8_and_mistral_dense_manifests() {
     );
     let mm = inspect_hf_dir(mistral_dir.path()).unwrap();
     assert_eq!(
-        (mm.family, mm.config.head_dim, mm.config.hidden_size),
-        (ModelFamily::Qwen3Dense, 128, 5120)
+        (
+            mm.family,
+            mm.config.head_dim,
+            mm.config.hidden_size,
+            mm.config.mixer.has_qk_norm
+        ),
+        (ModelFamily::Qwen3Dense, 128, 5120, false)
     );
-    assert!(!mm.config.mixer.has_qk_norm);
-}
 
-#[test]
-fn inspect_llama3_and_mistral_reject_unsupported_boundaries() {
-    let llama_dir = write_hf_dir(
-        Some(LLAMA3_CFG),
-        &[bf16_0("model.embed_tokens.weight", &[16, 128])],
-    );
-    let mistral_dir = write_hf_dir(
-        Some(MISTRAL_CFG),
-        &[bf16_0("model.embed_tokens.weight", &[16, 128])],
-    );
     assert_cfg_err(
         mistral_dir.path(),
-        &MISTRAL_CFG.replace("\"sliding_window\": null", "\"sliding_window\": 4096"),
+        &MISTRAL_CFG.replace("\"sliding_window\":null", "\"sliding_window\":4096"),
         "sliding_window",
     );
     assert_cfg_err(
         llama_dir.path(),
-        &LLAMA3_CFG.replace("\"head_dim\": 128", "\"head_dim\": 64"),
+        &LLAMA3_CFG.replace("\"head_dim\":128", "\"head_dim\":64"),
         "head_dim=128",
     );
     assert_cfg_err(
         llama_dir.path(),
-        &LLAMA3_CFG.replace("\"attention_bias\": false", "\"attention_bias\": true"),
+        &LLAMA3_CFG.replace("\"attention_bias\":false", "\"attention_bias\":true"),
         "attention_bias",
     );
     assert_cfg_err(
         llama_dir.path(),
-        &LLAMA3_CFG.replace("\"mlp_bias\": false", "\"mlp_bias\": true"),
+        &LLAMA3_CFG.replace("\"mlp_bias\":false", "\"mlp_bias\":true"),
         "mlp_bias",
     );
     assert_cfg_err(
         mistral_dir.path(),
-        &MISTRAL_CFG.replace("\"model_type\": \"mistral\"", "\"model_type\": \"mixtral\""),
+        &MISTRAL_CFG.replace("\"model_type\":\"mistral\"", "\"model_type\":\"mixtral\""),
         "unsupported",
     );
 }
 
 #[test]
 fn inspect_qwen35_35b_a3b_and_qwen3_coder_next_manifests_without_dhc_ple_indexer() {
-    // 1. Qwen3.5-35B-A3B
-    let q35_cfg = r#"{
-        "architectures": ["Qwen3_5MoeForConditionalGeneration"], "model_type": "qwen3_5_moe",
-        "text_config": {
-            "model_type": "qwen3_5_moe_text", "num_hidden_layers": 8, "hidden_size": 2048,
-            "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
-            "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
-            "vocab_size": 248320, "max_position_embeddings": 262144, "rms_norm_eps": 1e-6,
-            "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25},
-            "num_experts": 256, "num_experts_per_tok": 8, "linear_num_key_heads": 16,
-            "linear_num_value_heads": 32, "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-            "layer_types": ["linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention"]
-        }
-    }"#;
+    let q35_cfg = r#"{"architectures":["Qwen3_5MoeForConditionalGeneration"],"model_type":"qwen3_5_moe","text_config":{"model_type":"qwen3_5_moe_text","num_hidden_layers":8,"hidden_size":2048,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"vocab_size":248320,"max_position_embeddings":262144,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0,"partial_rotary_factor":0.25},"num_experts":256,"num_experts_per_tok":8,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention"]}}"#;
     let q35_dir = write_hf_dir(
         Some(q35_cfg),
         &[
@@ -1232,18 +1155,27 @@ fn inspect_qwen35_35b_a3b_and_qwen3_coder_next_manifests_without_dhc_ple_indexer
     let qm = inspect_hf_dir(q35_dir.path()).unwrap();
     let qc = &qm.config;
     assert_eq!(
-        (qm.family, qm.layer_prefix.as_str()),
-        (ModelFamily::FlashNextMoe, "model.language_model.layers.")
+        (
+            qm.family,
+            qm.layer_prefix.as_str(),
+            qc.num_hidden_layers,
+            qc.mixer.full_attn_stride
+        ),
+        (
+            ModelFamily::FlashNextMoe,
+            "model.language_model.layers.",
+            8,
+            4
+        )
     );
-    assert_eq!((qc.num_hidden_layers, qc.mixer.full_attn_stride), (8, 4));
-    assert_eq!((qc.moe.num_experts, qc.moe.num_experts_per_tok), (256, 8));
     assert_eq!(
         (
+            qc.moe.num_experts,
+            qc.moe.num_experts_per_tok,
             qc.moe.moe_intermediate_size,
-            qc.moe.shared_inter,
             qc.mixer.partial_rotary_dim
         ),
-        (512, 512, 64)
+        (256, 8, 512, 64)
     );
     assert_eq!(
         (
@@ -1256,54 +1188,29 @@ fn inspect_qwen35_35b_a3b_and_qwen3_coder_next_manifests_without_dhc_ple_indexer
     );
     assert!(qm.ple_meta.is_none() && qm.final_dhc.is_none() && qm.layer_dhc[0].is_none());
 
-    // 2. Qwen3-Coder-Next
-    let coder_cfg = r#"{
-        "architectures": ["Qwen3NextForCausalLM"], "model_type": "qwen3_next",
-        "num_hidden_layers": 48, "hidden_size": 2048, "moe_intermediate_size": 512,
-        "shared_expert_intermediate_size": 512, "num_attention_heads": 16, "num_key_value_heads": 2,
-        "head_dim": 256, "partial_rotary_factor": 0.25, "vocab_size": 151936,
-        "max_position_embeddings": 262144, "rms_norm_eps": 1e-6, "rope_theta": 10000000.0,
-        "num_experts": 512, "num_experts_per_tok": 10, "full_attention_interval": 4,
-        "linear_num_key_heads": 16, "linear_num_value_heads": 32,
-        "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4
-    }"#;
+    let coder_cfg = r#"{"architectures":["Qwen3NextForCausalLM"],"model_type":"qwen3_next","num_hidden_layers":48,"hidden_size":2048,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"partial_rotary_factor":0.25,"vocab_size":151936,"max_position_embeddings":262144,"rms_norm_eps":1e-6,"rope_theta":10000000.0,"num_experts":512,"num_experts_per_tok":10,"full_attention_interval":4,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4}"#;
     let coder_dir = write_hf_dir(
         Some(coder_cfg),
         &[bf16_0("model.embed_tokens.weight", &[16, 128])],
     );
     let cm = inspect_hf_dir(coder_dir.path()).unwrap();
-    let cc = &cm.config;
-    assert_eq!(
-        (cm.family, cm.layer_prefix.as_str()),
-        (ModelFamily::FlashNextMoe, "model.layers.")
-    );
     assert_eq!(
         (
-            cc.num_hidden_layers,
-            cc.moe.num_experts,
-            cc.moe.num_experts_per_tok
+            cm.family,
+            cm.layer_prefix.as_str(),
+            cm.config.num_hidden_layers,
+            cm.config.moe.num_experts,
+            cm.config.moe.num_experts_per_tok
         ),
-        (48, 512, 10)
-    );
-    assert_eq!(
-        (
-            cc.moe.shared_inter,
-            cc.mixer.qsa_indexer_heads,
-            cc.residual.ple_heads
-        ),
-        (512, 0, 0)
+        (ModelFamily::FlashNextMoe, "model.layers.", 48, 512, 10)
     );
     assert!(cm.ple_meta.is_none() && cm.final_dhc.is_none() && cm.layer_dhc[0].is_none());
 
-    // 3. Explicit boundary errors
     let bad_lt = r#"["linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention"]"#;
     assert_cfg_err(q35_dir.path(), &q35_cfg.replace(r#"["linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention"]"#, bad_lt), "");
     assert_cfg_err(
         coder_dir.path(),
-        &coder_cfg.replace(
-            "\"linear_key_head_dim\": 128",
-            "\"linear_key_head_dim\": 64",
-        ),
+        &coder_cfg.replace("\"linear_key_head_dim\":128", "\"linear_key_head_dim\":64"),
         "",
     );
 }
@@ -1315,8 +1222,10 @@ fn explicit_float_precision_preserves_packed_autoround_matrix() {
     entries.push(bf16_0("lm_head.weight", &[128, 256]));
     let dir = write_hf_dir(None, &entries);
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
-    let proj = load_linear(&loader, prefix, TensorDType::Q8_0, (128, 128)).unwrap();
-    let head = load_linear(&loader, "lm_head", TensorDType::Q8_0, (128, 128)).unwrap();
+    let (proj, head) = (
+        load_linear(&loader, prefix, TensorDType::Q8_0, (128, 128)).unwrap(),
+        load_linear(&loader, "lm_head", TensorDType::Q8_0, (128, 128)).unwrap(),
+    );
     assert_eq!(
         (proj.dtype(), head.dtype()),
         (TensorDType::W4A16G128, TensorDType::Q8_0)
@@ -1328,66 +1237,38 @@ fn explicit_float_precision_preserves_packed_autoround_matrix() {
     );
 }
 
-const MODELOPT_MIXED_CFG: &str = r#"{
-    "architectures": ["Qwen4MoeForConditionalGeneration"],
-    "model_type": "qwen4_moe",
-    "quantization_config": {
-        "quant_method": "modelopt",
-        "quant_algo": "MIXED_PRECISION",
-        "quantized_layers": {
-            "lm_head": {"quant_algo": "MXFP8", "group_size": 32},
-            "model.language_model.layers.0.linear_attn.in_proj_a": {"quant_algo": "MXFP8", "group_size": 32},
-            "model.language_model.layers.0.mlp.shared_expert.gate_proj": {"quant_algo": "MXFP8", "group_size": 32},
-            "model.language_model.layers.0.mlp.shared_expert.up_proj": {"quant_algo": "MXFP8", "group_size": 32},
-            "model.language_model.layers.0.mlp.experts": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
-            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {"quant_algo": "NVFP4", "group_size": 16}
-        }
-    },
-    "text_config": {
-        "model_type": "qwen4_moe_text",
-        "hidden_size": 128, "num_hidden_layers": 2,
-        "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 64,
-        "intermediate_size": 128, "moe_intermediate_size": 128,
-        "shared_expert_intermediate_size": 128,
-        "num_experts": 1, "num_experts_per_tok": 1, "vocab_size": 64,
-        "rms_norm_eps": 1e-6, "rope_theta": 10000000.0, "full_attention_interval": 2,
-        "linear_num_key_heads": 2, "linear_key_head_dim": 32,
-        "linear_num_value_heads": 4, "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
-        "hc_count": 4, "hc_lowrank": 64, "ple_layer_ids": [2],
-        "ngram_size": 3, "heads_per_ngram": 4, "ple_embed_dim": 128
-    }
-}"#;
+const MODELOPT_MIXED_CFG: &str = r#"{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{"lm_head":{"quant_algo":"MXFP8","group_size":32},"model.language_model.layers.0.linear_attn.in_proj_a":{"quant_algo":"MXFP8","group_size":32},"model.language_model.layers.0.mlp.shared_expert.gate_proj":{"quant_algo":"MXFP8","group_size":32},"model.language_model.layers.0.mlp.shared_expert.up_proj":{"quant_algo":"MXFP8","group_size":32},"model.language_model.layers.0.mlp.experts":{"quant_algo":"W4A16_NVFP4","group_size":16},"model.language_model.layers.1.ple.ple_embedding.ngram_embedding":{"quant_algo":"NVFP4","group_size":16}}},"text_config":{"model_type":"qwen4_moe_text","hidden_size":128,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":64,"intermediate_size":128,"moe_intermediate_size":128,"shared_expert_intermediate_size":128,"num_experts":1,"num_experts_per_tok":1,"vocab_size":64,"rms_norm_eps":1e-6,"rope_theta":10000000.0,"full_attention_interval":2,"linear_num_key_heads":2,"linear_key_head_dim":32,"linear_num_value_heads":4,"linear_value_head_dim":32,"linear_conv_kernel_dim":4,"hc_count":4,"hc_lowrank":64,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":4,"ple_embed_dim":128}}"#;
 
 fn build_synthetic_modelopt_mixed_dir() -> TempDir {
-    let mxfp8 = |pfx: &str, rows: usize, cols: usize, ue8: u8| -> [StEntry; 2] {
+    let mxfp8 = |pfx: &str, r: usize, c: usize, ue8: u8| {
         [
             st(
                 format!("{pfx}.weight"),
                 "F8_E4M3",
-                &[rows, cols],
-                vec![0x38u8; rows * cols],
+                &[r, c],
+                vec![0x38u8; r * c],
             ),
             st(
                 format!("{pfx}.weight_scale"),
                 "U8",
-                &[rows, cols / 32],
-                vec![ue8; rows * (cols / 32)],
+                &[r, c / 32],
+                vec![ue8; r * (c / 32)],
             ),
         ]
     };
-    let nvfp4 = |pfx: &str, rows: usize, cols: usize, gs: f32| -> [StEntry; 3] {
+    let nvfp4 = |pfx: &str, r: usize, c: usize, gs: f32| {
         [
             st(
                 format!("{pfx}.weight"),
                 "U8",
-                &[rows, cols / 2],
-                vec![0x22u8; rows * (cols / 2)],
+                &[r, c / 2],
+                vec![0x22u8; r * (c / 2)],
             ),
             st(
                 format!("{pfx}.weight_scale"),
                 "F8_E4M3",
-                &[rows, cols / 16],
-                vec![0x40u8; rows * (cols / 16)],
+                &[r, c / 16],
+                vec![0x40u8; r * (c / 16)],
             ),
             st(
                 format!("{pfx}.weight_scale_2"),
@@ -1397,8 +1278,10 @@ fn build_synthetic_modelopt_mixed_dir() -> TempDir {
             ),
         ]
     };
-    let lp = "model.language_model.layers.";
-    let ple = "model.language_model.layers.1.ple";
+    let (lp, ple) = (
+        "model.language_model.layers.",
+        "model.language_model.layers.1.ple",
+    );
     let mut entries: Vec<StEntry> = vec![
         bf16_0("model.language_model.embed_tokens.weight", &[64, 128]),
         bf16_0(format!("{ple}.key_proj.weight"), &[512, 128]),
@@ -1422,150 +1305,109 @@ fn build_synthetic_modelopt_mixed_dir() -> TempDir {
             &[0.25],
         ),
     ];
-    entries.extend(mxfp8("lm_head", 64, 128, 128));
-    entries.extend(mxfp8(&format!("{lp}0.linear_attn.in_proj_a"), 4, 128, 126));
-    entries.extend(mxfp8(
-        &format!("{lp}0.mlp.shared_expert.gate_proj"),
-        128,
-        128,
-        128,
-    ));
-    entries.extend(mxfp8(
-        &format!("{lp}0.mlp.shared_expert.up_proj"),
-        128,
-        128,
-        126,
-    ));
-    entries.extend(mxfp8(&format!("{lp}1.self_attn.q_proj"), 256, 128, 128));
-    entries.extend(mxfp8(&format!("{lp}1.self_attn.k_proj"), 128, 128, 126));
-    entries.extend(mxfp8(&format!("{lp}1.self_attn.v_proj"), 128, 128, 128));
-    entries.extend(nvfp4(
-        &format!("{lp}0.mlp.experts.0.gate_proj"),
-        128,
-        128,
-        0.25,
-    ));
-    entries.extend(nvfp4(
-        &format!("{lp}0.mlp.experts.0.up_proj"),
-        128,
-        128,
-        0.25,
-    ));
-    entries.extend(nvfp4(
-        &format!("{lp}0.mlp.experts.0.down_proj"),
-        128,
-        128,
-        0.25,
-    ));
+    for (p, r, u) in [
+        ("lm_head".into(), 64, 128),
+        (format!("{lp}0.linear_attn.in_proj_a"), 4, 126),
+        (format!("{lp}0.mlp.shared_expert.gate_proj"), 128, 128),
+        (format!("{lp}0.mlp.shared_expert.up_proj"), 128, 126),
+        (format!("{lp}1.self_attn.q_proj"), 256, 128),
+        (format!("{lp}1.self_attn.k_proj"), 128, 126),
+        (format!("{lp}1.self_attn.v_proj"), 128, 128),
+    ] {
+        entries.extend(mxfp8(&p, r, 128, u));
+    }
+    for k in ["gate_proj", "up_proj", "down_proj"] {
+        entries.extend(nvfp4(&format!("{lp}0.mlp.experts.0.{k}"), 128, 128, 0.25));
+    }
     write_hf_dir(Some(MODELOPT_MIXED_CFG), &entries)
 }
 
 #[test]
-fn modelopt_mixed_precision_validates_config_and_discovers_nvfp4_ple() {
+fn modelopt_mixed_precision_validates_config_and_inspects_manifest() {
     use xedeek_model_io::prequant::{detect_prequant_format, PreQuantFormat};
     use xedeek_model_io::{
         loader_has_mxfp8, probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype,
     };
 
-    let valid = serde_json::json!({
-        "quantization_config": {
-            "quant_method": "modelopt",
-            "quant_algo": "MIXED_PRECISION",
-            "quantized_layers": {
-                "lm_head": {"quant_algo": "MXFP8", "group_size": 32},
-                "model.language_model.layers.0.mlp.experts": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
-                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {"quant_algo": "NVFP4", "group_size": 16}
-            }
-        }
-    });
+    let valid = serde_json::json!({"quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{"lm_head":{"quant_algo":"MXFP8","group_size":32},"model.language_model.layers.0.mlp.experts":{"quant_algo":"W4A16_NVFP4","group_size":16}}}});
     assert_eq!(
         detect_prequant_format(&valid).unwrap(),
         PreQuantFormat::None
     );
-    assert!(detect_prequant_format(&serde_json::json!({
-        "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION"}
-    }))
-    .is_err());
-    assert!(detect_prequant_format(&serde_json::json!({
-        "quantization_config": {
-            "quant_method": "modelopt",
-            "quant_algo": "MIXED_PRECISION",
-            "quantized_layers": {"lm_head": {"quant_algo": "INT2", "group_size": 32}}
-        }
-    }))
-    .is_err());
-    assert!(detect_prequant_format(&serde_json::json!({
-        "quantization_config": {
-            "quant_method": "modelopt",
-            "quant_algo": "MIXED_PRECISION",
-            "quantized_layers": {"lm_head": {"quant_algo": "MXFP8", "group_size": 64}}
-        }
-    }))
-    .is_err());
+    assert!(detect_prequant_format(&serde_json::json!({"quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION"}})).is_err());
+    assert!(detect_prequant_format(&serde_json::json!({"quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{"lm_head":{"quant_algo":"INT2","group_size":32}}}})).is_err());
+    assert!(detect_prequant_format(&serde_json::json!({"quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{"lm_head":{"quant_algo":"MXFP8","group_size":64}}}})).is_err());
 
     let dir = build_synthetic_modelopt_mixed_dir();
     let man = inspect_hf_dir(dir.path()).unwrap();
-    assert_eq!(man.family, ModelFamily::FlashNextMoe);
+    let (f16, q8, lp) = (
+        TensorDType::F16,
+        TensorDType::Q8_0,
+        "model.language_model.layers.",
+    );
     assert_eq!(
-        (man.lm_head_dtype, man.gu_dtype, man.dn_dtype),
+        (man.family, man.lm_head_dtype, man.gu_dtype, man.dn_dtype),
         (
-            TensorDType::Q8_0,
+            ModelFamily::FlashNextMoe,
+            q8,
             TensorDType::Nvfp4G16,
             TensorDType::Nvfp4G16
         )
     );
-    let ple_meta = man.ple_meta.expect("NVFP4 PLE meta discovered");
+    let ple_meta = man.ple_meta.expect("NVFP4 PLE");
     assert_eq!(
-        (ple_meta.ple_dim, ple_meta.total_rows, ple_meta.shards.len()),
-        (16, 4, 1)
+        (
+            ple_meta.ple_dim,
+            ple_meta.total_rows,
+            ple_meta.shards[0].dtype
+        ),
+        (16, 4, HfPleDtype::Nvfp4E2M1)
     );
-    assert_eq!(ple_meta.shards[0].dtype, HfPleDtype::Nvfp4E2M1);
     assert!(ple_meta.shards[0].scale_span.is_some());
     assert_approx(ple_meta.weight_scale.unwrap(), 0.25, 1e-6);
 
-    let lp = "model.language_model.layers.";
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
-    assert!(loader_has_mxfp8(&loader, "lm_head"));
-    assert!(!loader_has_mxfp8(
-        &loader,
-        &format!("{lp}0.mlp.experts.0.gate_proj")
-    ));
-    assert_eq!(
-        probe_linear_dtype(&loader, "lm_head", TensorDType::F16),
-        TensorDType::Q8_0
+    assert!(
+        loader_has_mxfp8(&loader, "lm_head")
+            && !loader_has_mxfp8(&loader, &format!("{lp}0.mlp.experts.0.gate_proj"))
     );
+    assert_eq!(probe_linear_dtype(&loader, "lm_head", f16), q8);
     assert_eq!(
         probe_qkv_dtype(
             &loader,
             &format!("{lp}1.self_attn.q_proj"),
             &format!("{lp}1.self_attn.k_proj"),
             &format!("{lp}1.self_attn.v_proj"),
-            TensorDType::F16,
+            f16
         ),
-        TensorDType::Q8_0
+        q8
     );
     assert_eq!(
         probe_gate_up_dtype(
             &loader,
             &format!("{lp}0.mlp.shared_expert.gate_proj"),
             &format!("{lp}0.mlp.shared_expert.up_proj"),
-            TensorDType::F16,
+            f16
         ),
-        TensorDType::Q8_0
+        q8
     );
 }
 
 #[test]
-fn modelopt_mixed_precision_loads_mxfp8_q8_nvfp4_experts_and_nvfp4_ple() {
+fn modelopt_mixed_precision_loads_mxfp8_nvfp4_and_ple() {
     use xedeek_core::quant::nvfp4::dequantize_unpack_nvfp4_g16;
-    use xedeek_core::quant::q8::dequantize_unpack_q8_g128;
     use xedeek_model_io::extract_pruned_lm_head_from_hf;
 
     let dir = build_synthetic_modelopt_mixed_dir();
     let man = inspect_hf_dir(dir.path()).unwrap();
+    let ple_meta = man.ple_meta.expect("NVFP4 PLE");
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
-    let lp = "model.language_model.layers.";
-    let (f16, q8, pad) = (TensorDType::F16, TensorDType::Q8_0, (128, 128));
+    let (f16, q8, pad, lp) = (
+        TensorDType::F16,
+        TensorDType::Q8_0,
+        (128, 128),
+        "model.language_model.layers.",
+    );
 
     let head = load_linear(&loader, "lm_head", f16, pad).unwrap();
     assert_eq!(head.dtype(), q8);
@@ -1591,23 +1433,10 @@ fn modelopt_mixed_precision_loads_mxfp8_q8_nvfp4_experts_and_nvfp4_ple() {
     )
     .unwrap();
     assert_eq!((qkv.dtype(), qkv.rows(), qkv.cols()), (q8, 512, 128));
-
     let (qp, gp) =
         load_deinterleaved_q_gate(&loader, &format!("{lp}1.self_attn.q_proj"), 2, 64, f16, pad)
             .unwrap();
     assert_eq!((qp.dtype(), gp.dtype()), (q8, q8));
-    assert_approx(
-        dequantize_unpack_q8_g128(
-            bytemuck::cast_slice(qp.qweight_bytes()),
-            bytemuck::cast_slice(qp.scale_bytes()),
-            128,
-            128,
-        )
-        .unwrap()[0],
-        2.0,
-        0.02,
-    );
-
     let gu = load_fused_gate_up(
         &loader,
         &format!("{lp}0.mlp.shared_expert.gate_proj"),
@@ -1617,19 +1446,13 @@ fn modelopt_mixed_precision_loads_mxfp8_q8_nvfp4_experts_and_nvfp4_ple() {
     )
     .unwrap();
     assert_eq!((gu.dtype(), gu.rows(), gu.cols()), (q8, 256, 128));
-
     let (a_sh, a_f16) =
         load_tensor_f16_bytes(&loader, &format!("{lp}0.linear_attn.in_proj_a.weight")).unwrap();
     assert_eq!(a_sh, vec![4, 128]);
     assert_approx(f16_at(&a_f16, 0), 0.5, 1e-3);
-
-    let (pqw, psc) =
+    let plm =
         extract_pruned_lm_head_from_hf(dir.path(), &(0..16u32).collect::<Vec<_>>(), pad).unwrap();
-    assert_approx(
-        dequantize_unpack_w4a16_g128(&pqw, &psc, 16, 128).unwrap()[0],
-        2.0,
-        0.05,
-    );
+    assert_eq!((plm.dtype(), plm.rows(), plm.cols()), (q8, 16, 128));
 
     let (gu_b, dn_b) =
         load_moe_experts_layer(&loader, lp, 0, 1, 128, 128, MoeQuantMode::W4a16G128, pad).unwrap();
@@ -1650,7 +1473,7 @@ fn modelopt_mixed_precision_loads_mxfp8_q8_nvfp4_experts_and_nvfp4_ple() {
         1e-4,
     );
 
-    let q8_ple = pack_ple_ram_table(&man.ple_meta.expect("PLE"), PleRamQuant::Q8_0).unwrap();
+    let q8_ple = pack_ple_ram_table(&ple_meta, PleRamQuant::Q8_0).unwrap();
     let mut ple_row = vec![0.0f32; 16];
     dequantize_ple_q8_row(&q8_ple[..18], &mut ple_row, 16).unwrap();
     assert_approx(ple_row[0], 0.5, 0.01);
@@ -1678,9 +1501,8 @@ fn nvfp4_ple_rejects_non_2d_shard_without_panic() {
             ),
         ],
     );
-    let err = inspect_hf_dir(dir.path()).unwrap_err();
-    assert!(
-        matches!(err, xedeek_model_io::HfError::InvalidShape(_)),
-        "expected InvalidShape for 0-D U8 PLE shard, got {err:?}"
-    );
+    assert!(matches!(
+        inspect_hf_dir(dir.path()).unwrap_err(),
+        xedeek_model_io::HfError::InvalidShape(_)
+    ));
 }

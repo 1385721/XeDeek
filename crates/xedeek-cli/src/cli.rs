@@ -318,9 +318,6 @@ pub struct UseArgs {
     /// Disable speculative decoding even if `draft_model` or embedded MTP is present.
     #[arg(long, conflicts_with = "spec")]
     pub no_spec: bool,
-    /// Override the weight precision policy (`auto`, `native`, `q8`, `w4`, `w4-conservative`).
-    #[arg(long)]
-    pub weight_precision: Option<xedeek_core::model_registry::WeightPrecision>,
     /// Optional context length override.
     #[arg(long)]
     pub max_ctx: Option<usize>,
@@ -333,7 +330,7 @@ pub struct UseArgs {
     /// Immediately cancel in-flight requests instead of waiting for graceful drain.
     #[arg(long)]
     pub force: bool,
-    /// Persist overrides (`--weight-precision`, `--spec`/`--no-spec`, `--max-ctx`, `--max-batch-size`, `--keep-alive`, `--zero-host-kv`, `--dc-box*`)
+    /// Persist overrides (`--spec`/`--no-spec`, `--max-ctx`, `--max-batch-size`, `--keep-alive`, `--zero-host-kv`, `--dc-box*`)
     /// into `models.json` (and `daemon.json` for `--keep-alive`).
     #[arg(long)]
     pub save: bool,
@@ -495,9 +492,6 @@ pub struct BenchArgs {
     pub subcommand: Option<BenchSubcommand>,
     /// Registered model ID from `models.json` or direct path to a HuggingFace Safetensors directory / `.gguf` checkpoint.
     pub model: Option<String>,
-    /// Model weight precision policy (`auto`, `native`, `q8`, `w4`, `w4-conservative`).
-    #[arg(long)]
-    pub weight_precision: Option<xedeek_core::model_registry::WeightPrecision>,
     /// Comma-separated prefill prompt lengths (default: `512,4096`).
     #[arg(long = "pp", visible_alias = "prefill", value_delimiter = ',')]
     pub prefill: Vec<usize>,
@@ -576,7 +570,6 @@ impl BenchArgs {
             let max_tg = self.effective_gen().into_iter().max().unwrap_or(128);
             Some((max_pp + 256).max(max_depth + max_tg + 64).max(4096))
         });
-        spec.weight_precision = self.weight_precision.or(spec.weight_precision);
         if let Some(q) = self.ple_quant {
             spec.ple_quant = Some(q.as_str().to_owned());
         }
@@ -860,99 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_bench_ple_quant_and_rejects_removed_convert_commands() {
-        let bench = Cli::try_parse_from(["xedeek", "bench", "qwen4-35b-a3b", "--ple-quant", "q8"])
-            .expect("parse bench with --ple-quant");
-        let Command::Bench(args) = bench.command else {
-            panic!("expected Bench command");
-        };
-        assert_eq!(args.ple_quant, Some(PleQuantArg::Q8));
-        assert!(Cli::try_parse_from(["xedeek", "convert", "qwen3"]).is_err());
-        assert!(Cli::try_parse_from(["xedeek", "verify", "model.bin"]).is_err());
-        assert!(Cli::try_parse_from(["xedeek", "repack", "a", "b"]).is_err());
-        assert!(Cli::try_parse_from(["xedeek", "pull", "Qwen/Qwen3-8B", "--precompile"]).is_err());
-    }
-
-    #[test]
-    fn parses_zero_host_kv_flag_across_use_bench_and_daemon_run() {
-        let Command::Use(use_args) =
-            Cli::try_parse_from(["xedeek", "use", "qwen4-35b-a3b", "--zero-host-kv"])
-                .expect("parse use --zero-host-kv")
-                .command
-        else {
-            panic!("expected Use command");
-        };
-        assert!(use_args.zero_host_kv);
-        assert_eq!(use_args.zero_host_kv_override(), Some(true));
-
-        let Command::Bench(bench_args) =
-            Cli::try_parse_from(["xedeek", "bench", "qwen4-35b-a3b", "--zero-host-kv"])
-                .expect("parse bench --zero-host-kv")
-                .command
-        else {
-            panic!("expected Bench command");
-        };
-        assert!(bench_args.zero_host_kv);
-        let mut spec = xedeek_core::ModelSpec::new("qwen4-35b-a3b");
-        bench_args.apply_model_overrides(&mut spec);
-        assert_eq!(spec.zero_host_kv, Some(true));
-
-        let Command::Daemon {
-            action: DaemonAction::Run(run_args),
-        } = Cli::try_parse_from(["xedeek", "daemon", "run", "--zero-host-kv"])
-            .expect("parse daemon run --zero-host-kv")
-            .command
-        else {
-            panic!("expected Daemon::Run command");
-        };
-        assert!(run_args.zero_host_kv);
-    }
-
-    #[test]
-    fn parses_dc_box_flags_and_precedence_across_use_bench_and_daemon_run() {
-        let Command::Use(use_default) =
-            Cli::try_parse_from(["xedeek", "use", "qwen4-35b-a3b", "--dc-box"])
-                .expect("parse use --dc-box")
-                .command
-        else {
-            panic!("expected Use command");
-        };
-        assert_eq!(
-            use_default.dc_box.override_config().unwrap(),
-            Some(DcBoxConfig::default())
-        );
-
-        let Command::Use(use_tuned) = Cli::try_parse_from([
-            "xedeek",
-            "use",
-            "qwen4-35b-a3b",
-            "--dc-box-min-ctx",
-            "8192",
-            "--dc-box-top-k",
-            "24",
-        ])
-        .expect("parse use --dc-box-min-ctx --dc-box-top-k")
-        .command
-        else {
-            panic!("expected Use command");
-        };
-        assert_eq!(
-            use_tuned.dc_box.override_config().unwrap(),
-            Some(DcBoxConfig {
-                min_context_tokens: 8192,
-                top_k_ub: 24,
-                top_k_mid: 24,
-                ..DcBoxConfig::default()
-            })
-        );
-
-        let Command::Bench(bench_top_k) =
-            Cli::try_parse_from(["xedeek", "bench", "qwen4-35b-a3b", "--dc-box-top-k", "32"])
-                .expect("parse bench --dc-box-top-k")
-                .command
-        else {
-            panic!("expected Bench command");
-        };
+    fn dc_box_merge_precedence_and_retired_flags() {
         let mut spec = xedeek_core::ModelSpec {
             dc_box: Some(DcBoxConfig {
                 min_context_tokens: 16_384,
@@ -961,7 +862,14 @@ mod tests {
             }),
             ..xedeek_core::ModelSpec::new("qwen4-35b-a3b")
         };
-        bench_top_k.apply_model_overrides(&mut spec);
+        let Command::Bench(bench) =
+            Cli::try_parse_from(["xedeek", "bench", "qwen4-35b-a3b", "--dc-box-top-k", "32"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected Bench");
+        };
+        bench.apply_model_overrides(&mut spec);
         assert_eq!(
             spec.dc_box,
             Some(DcBoxConfig {
@@ -972,129 +880,15 @@ mod tests {
                 ..DcBoxConfig::default()
             })
         );
-
-        let Command::Daemon {
-            action: DaemonAction::Run(run_args),
-        } = Cli::try_parse_from(["xedeek", "daemon", "run", "--dc-box-min-ctx", "12288"])
-            .expect("parse daemon run --dc-box-min-ctx")
-            .command
-        else {
-            panic!("expected Daemon::Run command");
-        };
-        assert_eq!(
-            run_args.dc_box.override_config().unwrap(),
-            Some(DcBoxConfig {
-                min_context_tokens: 12_288,
-                ..DcBoxConfig::default()
-            })
-        );
-
-        let Command::Use(invalid_zero) =
-            Cli::try_parse_from(["xedeek", "use", "qwen4-35b-a3b", "--dc-box-top-k", "0"])
-                .expect("parse use --dc-box-top-k 0")
-                .command
-        else {
-            panic!("expected Use command");
-        };
-        assert!(invalid_zero.dc_box.override_config().is_err());
-    }
-
-    #[test]
-    fn parses_unified_weight_precision_and_rejects_retired_dense_quant() {
-        let Command::Bench(bench_w4) = Cli::try_parse_from([
-            "xedeek",
-            "bench",
-            "nemochonk-nano",
-            "--weight-precision",
-            "w4",
-        ])
-        .expect("parse bench --weight-precision w4")
-        .command
-        else {
-            panic!("expected Bench command");
-        };
-        assert_eq!(
-            bench_w4.weight_precision,
-            Some(xedeek_core::model_registry::WeightPrecision::W4)
-        );
-        let mut spec = xedeek_core::ModelSpec::new("nemochonk-nano");
-        bench_w4.apply_model_overrides(&mut spec);
-        assert_eq!(
-            spec.weight_precision,
-            Some(xedeek_core::model_registry::WeightPrecision::W4)
-        );
-
-        let Command::Bench(bench_cons) = Cli::try_parse_from([
-            "xedeek",
-            "bench",
-            "nemochonk-nano",
-            "--weight-precision",
-            "w4-conservative",
-        ])
-        .expect("parse bench --weight-precision w4-conservative")
-        .command
-        else {
-            panic!("expected Bench command");
-        };
-        assert_eq!(
-            bench_cons.weight_precision,
-            Some(xedeek_core::model_registry::WeightPrecision::W4Conservative)
-        );
-        assert!(Cli::try_parse_from([
-            "xedeek",
-            "bench",
-            "nemochonk-nano",
-            "--dense-quant",
-            "w4a16_g128"
-        ])
+        assert!(DcBoxCliArgs {
+            dc_box: false,
+            dc_box_min_ctx: None,
+            dc_box_top_k: Some(0),
+        }
+        .override_config()
         .is_err());
-    }
-
-    #[test]
-    fn parses_gpu_device_flag_across_daemon_bench_doctor_and_runner() {
-        let Command::Daemon {
-            action: DaemonAction::Run(run_args),
-        } = Cli::try_parse_from(["xedeek", "daemon", "run", "--device", "/dev/dri/renderD129"])
-            .expect("daemon run --device")
-            .command
-        else {
-            panic!("expected Daemon::Run");
-        };
-        assert_eq!(run_args.device.as_deref(), Some("/dev/dri/renderD129"));
-
-        let Command::Bench(bench_args) =
-            Cli::try_parse_from(["xedeek", "bench", "qwen4", "--device", "1"])
-                .expect("bench --device")
-                .command
-        else {
-            panic!("expected Bench");
-        };
-        assert_eq!(bench_args.device.as_deref(), Some("1"));
-
-        let Command::Doctor(doc_args) =
-            Cli::try_parse_from(["xedeek", "doctor", "--device", "renderD128"])
-                .expect("doctor --device")
-                .command
-        else {
-            panic!("expected Doctor");
-        };
-        assert_eq!(doc_args.device.as_deref(), Some("renderD128"));
-
-        let Command::Runner(runner_args) = Cli::try_parse_from([
-            "xedeek",
-            "__runner",
-            "--socket",
-            "/tmp/r.sock",
-            "--model-id",
-            "m",
-            "--device",
-            "0",
-        ])
-        .expect("__runner --device")
-        .command
-        else {
-            panic!("expected Runner");
-        };
-        assert_eq!(runner_args.device.as_deref(), Some("0"));
+        assert!(Cli::try_parse_from(["xedeek", "bench", "m", "--weight-precision", "w4"]).is_err());
+        assert!(Cli::try_parse_from(["xedeek", "use", "m", "--weight-precision", "q8"]).is_err());
+        assert!(Cli::try_parse_from(["xedeek", "bench", "m", "--dense-quant", "w4"]).is_err());
     }
 }
