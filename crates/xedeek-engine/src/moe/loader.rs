@@ -10,6 +10,7 @@ use xedeek_gpu::{
     ComputeSink, DeviceArena, DeviceBuffer, Event, EventPool, ImmediateList, KernelCatalog,
     L0Context, L0Runtime, MiscKernels, PinnedHostBuffer,
 };
+use xedeek_model_io::mone::MoneLayerMap;
 use xedeek_model_io::PackedExpertBank;
 
 use crate::arena_upload::WeightPass;
@@ -23,7 +24,7 @@ use crate::EngineError;
 
 use super::cold::{
     populate_slot_table, run_cold_eval_upload, ColdEvalWork, ColdMoeSpec, ExpertSwapPayload,
-    HostColdLayerSource, HostLayerColdExperts, HotExpertSlices, INDIRECT_SLOT,
+    HostColdLayerSource, HostLayerColdExperts, HotExpertSlices, MoneLayerCold, INDIRECT_SLOT,
 };
 use super::kernels::{
     dispatch_grouped_moe_pair, dispatch_m1_moe_pair, GroupedMoeDispatch, GroupedMoeIo,
@@ -75,12 +76,13 @@ impl MoeGpuCtx<'_> {
     }
 }
 
-/// Owned per-layer host cold-expert buffers (`W3A16`, `W4A16`, `NVFP4`, `MXFP4`).
+/// Owned per-layer host cold-expert buffers (`W3A16`, `W4A16`, `NVFP4`, `MXFP4`, and optional MoNE novices).
 #[derive(Default)]
 pub(crate) struct OwnedLayerExperts {
     cold: HostLayerColdExperts,
     gu_nv_gs: Vec<f32>,
     dn_nv_gs: Vec<f32>,
+    mone: Option<MoneLayerCold>,
 }
 
 impl OwnedLayerExperts {
@@ -99,7 +101,20 @@ impl OwnedLayerExperts {
             cold,
             gu_nv_gs,
             dn_nv_gs,
+            mone: None,
         })
+    }
+
+    pub(crate) fn from_mone_novices(mone: MoneLayerCold) -> Self {
+        Self {
+            mone: Some(mone),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_mone(mut self, mone: Option<MoneLayerCold>) -> Self {
+        self.mone = mone;
+        self
     }
 
     pub(crate) fn from_mxfp4(
@@ -116,12 +131,16 @@ impl OwnedLayerExperts {
 
     pub(crate) fn source(&self, lens: ExpertByteLens) -> HostColdLayerSource<'_> {
         HostColdLayerSource::new(&self.cold, lens, &self.gu_nv_gs, &self.dn_nv_gs)
+            .with_mone(self.mone.as_ref())
     }
     pub(crate) const fn host(&self) -> &HostLayerColdExperts {
         &self.cold
     }
     pub(crate) fn nvfp4_scales(&self) -> (&[f32], &[f32]) {
         (&self.gu_nv_gs, &self.dn_nv_gs)
+    }
+    pub(crate) const fn mone(&self) -> Option<&MoneLayerCold> {
+        self.mone.as_ref()
     }
 }
 
@@ -137,6 +156,12 @@ pub(crate) enum LayerColdBank {
 impl Default for LayerColdBank {
     fn default() -> Self {
         Self::Hybrid(OwnedLayerExperts::default())
+    }
+}
+
+impl From<OwnedLayerExperts> for LayerColdBank {
+    fn from(owned: OwnedLayerExperts) -> Self {
+        Self::Hybrid(owned)
     }
 }
 
@@ -252,15 +277,36 @@ fn upload_initial_hot_experts(
     hot_eids: &[u32],
     (gu_bank, dn_bank): (&PackedExpertBank, &PackedExpertBank),
     lens: ExpertByteLens,
+    mone: Option<&MoneLayerMap>,
 ) -> Result<(), EngineError> {
     let bank_e = gu_bank.num_experts();
+    let compact_owners: Vec<u32> = match mone {
+        Some(m) => hot_eids
+            .iter()
+            .map(|&e| {
+                m.compact_of(e as usize).map(|c| c as u32).ok_or_else(|| {
+                    EngineError::Runtime(format!("MoNE hot slot assigned to pruned expert {e}"))
+                })
+            })
+            .collect::<Result<_, _>>()?,
+        None => hot_eids.to_vec(),
+    };
     let planes = [
         gu_bank.qweight_bytes(),
         gu_bank.scale_bytes(),
         dn_bank.qweight_bytes(),
         dn_bank.scale_bytes(),
     ];
-    let is_id = upload_expert_planes(arena, list, ring, hot, planes, lens, Some(hot_eids), bank_e)?;
+    let is_id = upload_expert_planes(
+        arena,
+        list,
+        ring,
+        hot,
+        planes,
+        lens,
+        Some(&compact_owners),
+        bank_e,
+    )?;
     let gu_stride = if gu_bank.global_scales().len() == bank_e {
         1usize
     } else {
@@ -282,7 +328,7 @@ fn upload_initial_hot_experts(
         if is_id {
             upload_f32_arena(arena, list, ring, dst, all)?;
         } else {
-            let g: Vec<f32> = hot_eids
+            let g: Vec<f32> = compact_owners
                 .iter()
                 .flat_map(|&e| &all[e as usize * stride..(e as usize + 1) * stride])
                 .copied()
@@ -359,6 +405,7 @@ pub(crate) struct RoutedExpertPassSpec<'a> {
     pub(crate) indirect_ctx: Option<&'a L0Context>,
     pub(crate) retain_cold_when_full: bool,
     pub(crate) is_relu2: bool,
+    pub(crate) mone: Option<(&'a MoneLayerMap, Option<&'a [f32]>)>,
 }
 
 impl RoutedExpertPassSpec<'_> {
@@ -379,35 +426,22 @@ impl RoutedExpertPassSpec<'_> {
             indirect_ctx: None,
             retain_cold_when_full: false,
             is_relu2: false,
+            mone: None,
         }
     }
 }
 
-/// Unified two-pass routed-expert reserve + initial hot upload + optional cold bank builder
-/// shared across `flash_next` and `compiled`.
-pub(crate) fn load_routed_experts_pass(
-    p: &mut WeightPass<'_>,
+fn resolve_hot_owners_and_slots(
     spec: &RoutedExpertPassSpec<'_>,
     seed: ExpertSeedPolicy<'_>,
-    out_slots: Option<&mut Vec<i16>>,
-    load_banks: impl FnOnce() -> Result<(PackedExpertBank, PackedExpertBank), EngineError>,
-) -> Result<(HotExpertSlices, Option<LayerColdBank>), EngineError> {
-    let indirect = spec
-        .indirect_ctx
-        .filter(|_| spec.hot_cap < spec.num_experts);
-    let mut hot = alloc_hot_experts_with_gs_stride(
-        p,
-        spec.hot_cap,
-        spec.lens,
-        spec.quants,
-        if spec.is_relu2 { 1 } else { 2 },
-    )?;
-    let tbl_alloc = p.step_alloc(usize::from(indirect.is_some()) * 4 * spec.num_experts * 8)?;
-    if !p.is_upload() {
-        return Ok((hot, None));
-    }
-    let (owners, mut row): (Vec<u32>, Vec<i16>) = match seed {
-        ExpertSeedPolicy::Identity => ((0..spec.hot_cap as u32).collect(), Vec::new()),
+    need_row: bool,
+) -> Result<(Vec<u32>, Vec<i16>), EngineError> {
+    let mone_map = spec.mone.map(|(m, _)| m);
+    match seed {
+        ExpertSeedPolicy::Identity => match mone_map {
+            Some(m) => Ok((m.retained_ids()[..spec.hot_cap].to_vec(), Vec::new())),
+            None => Ok(((0..spec.hot_cap as u32).collect(), Vec::new())),
+        },
         ExpertSeedPolicy::Residency {
             residency,
             moe_layer_idx: ml,
@@ -416,8 +450,15 @@ pub(crate) fn load_routed_experts_pass(
             persisted,
             identity_if_full,
         } => {
-            if identity_if_full && spec.hot_cap == spec.num_experts {
-                let id: Vec<u32> = (0..spec.num_experts as u32).collect();
+            if let Some(m) = mone_map {
+                residency.set_non_promotable(ml as u32, m.pruned_ids())?;
+            }
+            let effective_full = mone_map.map_or(spec.num_experts, MoneLayerMap::retained_count);
+            if identity_if_full && spec.hot_cap == effective_full {
+                let id: Vec<u32> = match mone_map {
+                    Some(m) => m.retained_ids().to_vec(),
+                    None => (0..spec.num_experts as u32).collect(),
+                };
                 residency.init_hot_order(ml as u32, &id)?;
             } else {
                 seed_layer_hot_order(
@@ -431,20 +472,55 @@ pub(crate) fn load_routed_experts_pass(
                 )?;
             }
             let own = residency.slot_owner(ml as u32)?[..spec.hot_cap].to_vec();
-            let row = if out_slots.is_some() || indirect.is_some() {
+            let row = if need_row {
                 (0..spec.num_experts)
                     .map(|e| Ok(residency.slot_of(ml as u32, e as u32)?))
                     .collect::<Result<_, EngineError>>()?
             } else {
                 Vec::new()
             };
-            (own, row)
+            Ok((own, row))
         }
-    };
+    }
+}
+
+/// Unified two-pass routed-expert reserve + initial hot upload + optional cold bank builder
+/// shared across `flash_next` and `compiled`.
+pub(crate) fn load_routed_experts_pass(
+    p: &mut WeightPass<'_>,
+    spec: &RoutedExpertPassSpec<'_>,
+    seed: ExpertSeedPolicy<'_>,
+    out_slots: Option<&mut Vec<i16>>,
+    load_banks: impl FnOnce() -> Result<(PackedExpertBank, PackedExpertBank), EngineError>,
+) -> Result<(HotExpertSlices, Option<LayerColdBank>), EngineError> {
+    let mone_map = spec.mone.map(|(m, _)| m);
+    let indirect = spec
+        .indirect_ctx
+        .filter(|_| mone_map.is_none() && spec.hot_cap < spec.num_experts);
+    let mut hot = alloc_hot_experts_with_gs_stride(
+        p,
+        spec.hot_cap,
+        spec.lens,
+        spec.quants,
+        if spec.is_relu2 { 1 } else { 2 },
+    )?;
+    let tbl_alloc = p.step_alloc(usize::from(indirect.is_some()) * 4 * spec.num_experts * 8)?;
+    if !p.is_upload() {
+        return Ok((hot, None));
+    }
+    let (owners, mut row) =
+        resolve_hot_owners_and_slots(spec, seed, out_slots.is_some() || indirect.is_some())?;
     let (gu_b, dn_b) = load_banks()?;
     if spec.hot_cap > 0 {
         p.upload_with(|a, l, r| {
-            upload_initial_hot_experts((a, l, r), &hot, &owners, (&gu_b, &dn_b), spec.lens)
+            upload_initial_hot_experts(
+                (a, l, r),
+                &hot,
+                &owners,
+                (&gu_b, &dn_b),
+                spec.lens,
+                mone_map,
+            )
         })?;
     }
     let bank = if let Some(ctx) = indirect {
@@ -465,6 +541,19 @@ pub(crate) fn load_routed_experts_pass(
             hot: phys_hot,
             cold,
         })
+    } else if let Some((m, nov)) = spec.mone {
+        let mone_cold = MoneLayerCold::new(m, nov.map(<[f32]>::to_vec), spec.hidden)?;
+        if spec.hot_cap >= m.retained_count() {
+            // All retained experts fit in VRAM; only keep the compact novice vectors on host.
+            Some(LayerColdBank::Hybrid(OwnedLayerExperts::from_mone_novices(
+                mone_cold,
+            )))
+        } else {
+            Some(LayerColdBank::Hybrid(
+                OwnedLayerExperts::from_banks(gu_b, dn_b, spec.spill_dir)?
+                    .with_mone(Some(mone_cold)),
+            ))
+        }
     } else if spec.retain_cold_when_full || spec.hot_cap < spec.num_experts {
         Some(LayerColdBank::Hybrid(OwnedLayerExperts::from_banks(
             gu_b,
@@ -962,4 +1051,134 @@ pub(crate) fn run_cold_work(
         )?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::cold::{
+        eval_cold_experts_m1, ColdMoeSpec, HostColdLayerSource, HostLayerColdExperts,
+        MoneLayerCold, PreparedColdPrefill,
+    };
+    use crate::causal_target::{ExpertByteLens, ExpertQuant};
+    use xedeek_core::quant::nvfp4::{interleave_nvfp4_gate_up, quantize_pack_nvfp4_g16};
+    use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+    use xedeek_cpu::{CpuIsa, CpuMoeEngine};
+    use xedeek_model_io::mone::MoneLayerMap;
+
+    fn make_mone_nvfp4_fixture(
+        h: usize,
+        i: usize,
+    ) -> (
+        HostLayerColdExperts,
+        [f32; 4],
+        [f32; 2],
+        ExpertByteLens,
+        ColdMoeSpec,
+    ) {
+        let gu_src: Vec<f32> = (0..(2 * i * h))
+            .map(|k| ((k % 15) as f32 - 7.0) * 0.02)
+            .collect();
+        let dn_src: Vec<f32> = (0..(h * i))
+            .map(|k| ((k % 11) as f32 - 5.0) * 0.02)
+            .collect();
+        let (g_qw, g_sc, g_s2) = quantize_pack_nvfp4_g16(&gu_src[..i * h], i, h).unwrap();
+        let (u_qw, u_sc, u_s2) = quantize_pack_nvfp4_g16(&gu_src[i * h..], i, h).unwrap();
+        let (gu_qw, gu_sc) = interleave_nvfp4_gate_up(&g_qw, &g_sc, &u_qw, &u_sc, i, h).unwrap();
+        let (dn_qw, dn_sc, d_s2) = quantize_pack_nvfp4_g16(&dn_src, h, i).unwrap();
+        let pad_u32 = |v: &[u32]| [vec![0u32; v.len()], v.to_vec()].concat();
+        let pad_u8 = |v: &[u8]| [vec![0u8; v.len()], v.to_vec()].concat();
+        let cold = HostLayerColdExperts::from_heap(
+            pad_u32(&gu_qw),
+            Vec::new(),
+            pad_u8(&gu_sc),
+            pad_u32(&dn_qw),
+            Vec::new(),
+            pad_u8(&dn_sc),
+        );
+        let lens = ExpertByteLens::compute(ExpertQuant::Nvfp4G16, ExpertQuant::Nvfp4G16, h, i);
+        let spec = ColdMoeSpec {
+            gu_quant: ExpertQuant::Nvfp4G16,
+            dn_quant: ExpertQuant::Nvfp4G16,
+            hidden: h,
+            inter: i,
+            activation: crate::moe::MoeActivation::SwiGlu {
+                gate_cap: 7.0,
+                up_cap: 7.0,
+            },
+        };
+        (cold, [1.0, 1.0, g_s2, u_s2], [1.0, d_s2], lens, spec)
+    }
+
+    #[test]
+    fn mone_cold_eval_mixes_retained_experts_novices_and_zero_novice_parity() {
+        let engine = CpuMoeEngine::with_isa(1, CpuIsa::Scalar);
+        let (h, i) = (64usize, 64usize);
+        let x: Vec<u16> = (0..(2 * h))
+            .map(|k| f32_to_f16_bits(((k % 9) as f32 - 4.0) * 0.1))
+            .collect();
+        let map = MoneLayerMap::from_retained(4, vec![1, 3]).unwrap();
+        let (cold, gu_gs, dn_gs, lens, spec) = make_mone_nvfp4_fixture(h, i);
+        let novices = [vec![0.5f32; h], vec![-0.25f32; h]].concat();
+        let mone = MoneLayerCold::new(&map, Some(novices), h).unwrap();
+        let src = HostColdLayerSource::new(&cold, lens, &gu_gs, &dn_gs).with_mone(Some(&mone));
+
+        let mut ref_e3 = vec![0u16; h];
+        eval_cold_experts_m1(&engine, &src, spec, &[3], &[0.6], &x[..h], &mut ref_e3).unwrap();
+        let mut y_m1 = vec![0u16; h];
+        eval_cold_experts_m1(
+            &engine,
+            &src,
+            spec,
+            &[3, 0],
+            &[0.6, 0.4],
+            &x[..h],
+            &mut y_m1,
+        )
+        .unwrap();
+        let m1_err = y_m1
+            .iter()
+            .zip(&ref_e3)
+            .map(|(&got, &base)| (f16_bits_to_f32(got) - (f16_bits_to_f32(base) + 0.2)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(m1_err <= 2e-3, "MoNE M=1 mix max_err={m1_err}");
+
+        let prep = PreparedColdPrefill::build(
+            &src,
+            spec,
+            [
+                (3usize, &[0usize][..], &[0.6f32][..]),
+                (0usize, &[0usize][..], &[0.4f32][..]),
+                (2usize, &[1usize][..], &[0.8f32][..]),
+            ],
+        )
+        .unwrap()
+        .expect("non-empty prepared prefill");
+        let mut y_pre = vec![0x7E00u16; 2 * h];
+        prep.eval(&engine, spec, 2, &x, &mut y_pre).unwrap();
+        assert_eq!(&y_pre[..h], &y_m1[..]);
+        let tok1_err = y_pre[h..]
+            .iter()
+            .map(|&got| (f16_bits_to_f32(got) - (-0.2)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            tok1_err <= 1e-3,
+            "MoNE novice-only token max_err={tok1_err}"
+        );
+
+        let zero_mone = MoneLayerCold::new(&map, None, h).unwrap();
+        let zero_src =
+            HostColdLayerSource::new(&cold, lens, &gu_gs, &dn_gs).with_mone(Some(&zero_mone));
+        let mut y_zero = vec![0x7E00u16; h];
+        eval_cold_experts_m1(
+            &engine,
+            &zero_src,
+            spec,
+            &[0, 2],
+            &[0.5, 0.5],
+            &x[..h],
+            &mut y_zero,
+        )
+        .unwrap();
+        assert_eq!(y_zero, vec![0u16; h]);
+    }
 }

@@ -188,6 +188,7 @@ impl TensorCatalog {
         };
         let embed_key = [
             format!("{dot}embed_tokens.weight"),
+            format!("{dot}embeddings.weight"),
             format!("{dot}embed.weight"),
             "model.embed_tokens.weight".to_owned(),
             "embed_tokens.weight".to_owned(),
@@ -212,6 +213,7 @@ impl TensorCatalog {
         });
         let final_norm_key = [
             format!("{dot}norm.weight"),
+            format!("{dot}norm_f.weight"),
             format!("{dot}final_layernorm.weight"),
             "model.norm.weight".to_owned(),
             "norm.weight".to_owned(),
@@ -224,7 +226,10 @@ impl TensorCatalog {
 
     fn probe_quant(&self, base: &str) -> Option<ProbedQuant> {
         let ws = format!("{base}.weight_scale");
-        if self.has_key(&format!("{base}.weight_scale_2")) && self.has_key(&ws) {
+        if (self.has_key(&format!("{base}.weight_scale_2"))
+            || self.has_key(&format!("{base}.weight_global_scale")))
+            && self.has_key(&ws)
+        {
             return Some(ProbedQuant::PreQuant(TensorDType::Nvfp4G16));
         }
         if self.has_key(&format!("{base}_blocks")) && self.has_key(&format!("{base}_scales")) {
@@ -243,8 +248,22 @@ impl TensorCatalog {
             .get(&format!("{base}.weight"))
             .or_else(|| self.get(base))?;
         if info.dtype == "F8_E4M3" {
-            if self.get(&ws).is_some_and(|s| s.dtype == "U8") {
-                return Some(ProbedQuant::PreQuant(TensorDType::Mxfp8G32));
+            if let Some(sc) = self.get(&ws) {
+                if sc.dtype == "U8" {
+                    return Some(ProbedQuant::PreQuant(TensorDType::Mxfp8G32));
+                }
+                if info.shape.len() == 2
+                    && info.shape[0] > 0
+                    && info.shape[1] > 0
+                    && info.shape[0].is_multiple_of(16)
+                    && info.shape[1].is_multiple_of(32)
+                    && matches!(sc.dtype.as_str(), "F32" | "BF16" | "F16")
+                    && (matches!(sc.shape.as_slice(), [] | [1] | [1, 1])
+                        || sc.shape.as_slice() == [info.shape[0]]
+                        || sc.shape.as_slice() == [info.shape[0], 1])
+                {
+                    return Some(ProbedQuant::PreQuant(TensorDType::Fp8E4M3));
+                }
             }
             return Some(ProbedQuant::Fp8Source);
         }
@@ -261,6 +280,10 @@ impl TensorCatalog {
     fn linear_dims(&self, base: &str) -> Option<(u32, u32)> {
         if self.has_key(&format!("{base}.weight_scale_2")) {
             let w = self.get(&format!("{base}.weight"))?;
+            return (w.shape.len() == 2).then_some((w.shape[0] as u32, (w.shape[1] * 2) as u32));
+        }
+        if self.has_key(&format!("{base}.weight_global_scale")) {
+            let w = self.get(&format!("{base}.weight_packed"))?;
             return (w.shape.len() == 2).then_some((w.shape[0] as u32, (w.shape[1] * 2) as u32));
         }
         if let Some(wp) = self.get(&format!("{base}.weight_packed")) {
@@ -866,6 +889,7 @@ fn probe_model_quant(
         default_linear: match linear_probe {
             Some(ProbedQuant::PreQuant(TensorDType::Nvfp4G16)) => WeightQuant::Nvfp4G16,
             Some(ProbedQuant::PreQuant(TensorDType::Mxfp8G32)) => WeightQuant::Mxfp8G32,
+            Some(ProbedQuant::PreQuant(TensorDType::Fp8E4M3)) => WeightQuant::Fp8E4M3,
             Some(ProbedQuant::PreQuant(TensorDType::Q8_0)) => WeightQuant::Q8G128,
             _ => WeightQuant::W4A16G128,
         },

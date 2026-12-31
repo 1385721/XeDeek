@@ -10,13 +10,14 @@ pub(crate) mod wide_res;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use xedeek_core::arch::{EngineRoute, ModelPlan, ResidualSpec};
+use xedeek_core::arch::{ChannelMixerSpec, EngineRoute, ModelPlan, ResidualSpec};
 use xedeek_core::rope::{build_rope_cos_sin_f16_with_freqs, build_rope_cos_sin_f32_with_freqs};
 use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
 use xedeek_gpu::{
     DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, KernelUnit, L0Context, L0Runtime,
     PinnedHostBuffer,
 };
+use xedeek_model_io::mone::MoneRetainedMap;
 use xedeek_model_io::{inspect_model_path, CheckpointSource, HfDirManifest, MoeQuantMode};
 
 use crate::arena_upload::ArenaLayout;
@@ -26,11 +27,12 @@ use crate::kv::{validate_zero_host_spill_dir, PrefillPlan, KV_PAGE_TOKENS};
 use crate::linear_dispatch::WeightQuant;
 use crate::lm_head::LmHeadDevice;
 use crate::moe::{
-    init_default_residency, LayerColdBank, MoeActivation, MoeExecConfig, MoeExecutor,
-    PREFILL_CHUNK_M,
+    init_default_residency, populate_slot_table, LayerColdBank, MoeActivation, MoeExecConfig,
+    MoeExecutor, PREFILL_CHUNK_M,
 };
 use crate::ple::table::PleTableState;
 use crate::policy::hot_order::{hot_order_cache_path, try_load_persisted_hot_order};
+use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::prefix_cache::PrefixCacheManager;
 use crate::state::SnapshotMask;
 use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
@@ -141,6 +143,7 @@ pub(super) struct LoadCtx<'a> {
     pub(super) fp8_block: (usize, usize),
     pub(super) moe_quant: MoeQuantMode,
     pub(super) lm_head_dtype: TensorDType,
+    pub(super) mone_retained: Option<&'a MoneRetainedMap>,
     pub(super) plan: &'a ModelPlan,
     pub(super) cfg: &'a ModelConfig,
     pub(super) opts: &'a CompiledLoadOptions,
@@ -213,7 +216,49 @@ pub(super) fn init_moe_exec(
     host_layers: Vec<LayerColdBank>,
 ) -> Result<MoeExecutor, EngineError> {
     let ne = lc.cfg.moe.num_experts as usize;
-    let (mut res, _, h_slot_table) = init_default_residency(num_moe, ne, hot_cap)?;
+    let (mut res, h_slot_table, layer_hot_caps) = if let Some(mone) = lc.mone_retained {
+        let moe_layers: Vec<usize> = lc
+            .plan
+            .layers
+            .iter()
+            .filter(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. }))
+            .map(|l| l.layer_idx as usize)
+            .collect();
+        let caps: Vec<u32> = (0..num_moe)
+            .map(|mi| {
+                let gl = moe_layers.get(mi).copied().unwrap_or(mi);
+                mone.layer(gl)
+                    .map_or(hot_cap, |ml| hot_cap.min(ml.retained_count())) as u32
+            })
+            .collect();
+        let rcfg = ExpertResidencyConfig {
+            num_layers: num_moe.max(1) as u32,
+            num_experts: ne as u32,
+            hot_capacity: hot_cap as u32,
+            per_layer_hot_capacity: if caps.iter().any(|&c| c as usize != hot_cap) {
+                caps.clone()
+            } else {
+                Vec::new()
+            },
+            ..ExpertResidencyConfig::default()
+        };
+        let mut res = ExpertResidencyTracker::new(rcfg)?;
+        let identity: Vec<u32> = (0..ne as u32).collect();
+        for mi in 0..num_moe {
+            let gl = moe_layers.get(mi).copied().unwrap_or(mi);
+            if let Some(ml) = mone.layer(gl) {
+                res.set_non_promotable(mi as u32, ml.pruned_ids())?;
+                res.init_hot_order(mi as u32, ml.retained_ids())?;
+            } else {
+                res.init_hot_order(mi as u32, &identity)?;
+            }
+        }
+        let h_st = populate_slot_table(&res, num_moe, ne)?;
+        (res, h_st, caps)
+    } else {
+        let (res, _, h_st) = init_default_residency(num_moe, ne, hot_cap)?;
+        (res, h_st, Vec::new())
+    };
     if let Some(c) = lc
         .hot_path
         .and_then(|p| try_load_persisted_hot_order(p, num_moe, ne))
@@ -232,7 +277,7 @@ pub(super) fn init_moe_exec(
     } else {
         host_layers
     };
-    MoeExecutor::new(
+    let exec = MoeExecutor::new(
         lc.ctx,
         list,
         mcfg,
@@ -240,7 +285,12 @@ pub(super) fn init_moe_exec(
         hl,
         lc.opts.cpu_threads,
         h_slot_table,
-    )
+    )?;
+    Ok(if layer_hot_caps.is_empty() {
+        exec
+    } else {
+        exec.with_layer_hot_caps(layer_hot_caps)
+    })
 }
 
 pub(super) fn arena_parts(
@@ -294,6 +344,16 @@ impl CompiledEngine {
             .quant
             .fp8_block_size
             .map_or((128, 128), |b| (b as usize, b as usize));
+        let mone_retained = if cfg.moe.num_experts > 0 && model_path.is_dir() {
+            xedeek_model_io::load_mone_retained_map(
+                model_path,
+                &plan.tensor_map.layer_prefix,
+                cfg.num_hidden_layers as usize,
+                cfg.moe.num_experts as usize,
+            )?
+        } else {
+            None
+        };
         Self::load_inner(
             model_path,
             &src,
@@ -306,6 +366,7 @@ impl CompiledEngine {
                 plan.quant.lm_head,
             ),
             None,
+            mone_retained.as_ref(),
             Some(&meta),
             opts,
         )
@@ -353,6 +414,7 @@ impl CompiledEngine {
                 man.lm_head_dtype,
             ),
             man_opt,
+            man.mone_retained.as_ref(),
             pm,
             opts,
         )
@@ -375,6 +437,7 @@ impl CompiledEngine {
             TensorDType,
         ),
         man: Option<&HfDirManifest>,
+        mone_retained: Option<&MoneRetainedMap>,
         paged_meta: Option<&CompiledPlanMeta>,
         opts: &CompiledLoadOptions,
     ) -> Result<Self, EngineError> {
@@ -393,12 +456,13 @@ impl CompiledEngine {
         if let Some(m) = paged_meta {
             if m.num_moe_layers > 0 && !cfg.has_mamba2() {
                 if let Some(ld) = src.as_safetensors() {
-                    xedeek_model_io::require_packed_experts_from(
+                    xedeek_model_io::require_packed_experts_with_mone(
                         ld,
                         &plan.tensor_map.layer_prefix,
                         cfg.moe.first_k_dense_replace as usize,
                         cfg.num_hidden_layers as usize,
                         cfg.moe.num_experts as usize,
+                        mone_retained,
                     )?;
                 }
             }
@@ -545,8 +609,8 @@ impl CompiledEngine {
             m.layer_prefix.as_str()
         });
         let lc = args!(LoadCtx; ctx: &ctx, src: src, layer_prefix: lpfx, fp8_block: fp8_block, moe_quant: moe_quant,
-            lm_head_dtype: lm_head_dtype, plan: plan, cfg: cfg, opts: opts, sb: &sb, model_name: &model_name,
-            hot_path: hot_path.as_deref(), max_ctx: max_ctx, chunk_m: chunk_m, max_slots: max_slots);
+            lm_head_dtype: lm_head_dtype, mone_retained: mone_retained, plan: plan, cfg: cfg, opts: opts, sb: &sb,
+            model_name: &model_name, hot_path: hot_path.as_deref(), max_ctx: max_ctx, chunk_m: chunk_m, max_slots: max_slots);
         let arena_nvme_fp = format!(
             "compiled:{fp_str}:ctx={max_ctx}:swa={}:q={:?}:tp={}:mk={moe_min_k}",
             sb.swa_ring_cap,
