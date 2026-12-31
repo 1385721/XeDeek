@@ -9,7 +9,7 @@ use bytemuck::{cast_slice, cast_slice_mut};
 use xedeek_cpu::{
     CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuMoeEngine, LowBitExpertGroup,
     LowBitExpertView, MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group, Nvfp4ExpertGroup,
-    Nvfp4ExpertView,
+    Nvfp4ExpertView, Relu2ExpertGroup, Relu2ExpertView,
 };
 use xedeek_gpu::{DeviceArena, DeviceBuffer, Event, ImmediateList, PinnedHostBuffer};
 use xedeek_sys::{TempFileMmap, TempFileMmapWriter};
@@ -82,7 +82,7 @@ pub(crate) const INDIRECT_SLOT: i16 = 0x4000;
 pub(crate) enum ExpertSwapPayload<'a> {
     Packed {
         raws: [&'a [u8]; 4],
-        gu_gs: Option<[f32; 2]>,
+        gu_gs: Option<&'a [f32]>,
         dn_gs: Option<f32>,
     },
     Exchange {
@@ -121,7 +121,7 @@ enum SlotRowStage {
 fn stage_expert_swap_payload(
     stage: &mut [u8],
     raws: [&[u8]; 4],
-    gu_gs: Option<[f32; 2]>,
+    gu_gs: Option<&[f32]>,
     dn_gs: Option<f32>,
 ) -> Result<SwapStageLayout, EngineError> {
     let dn_b = dn_gs.map(f32::to_le_bytes);
@@ -130,7 +130,7 @@ fn stage_expert_swap_payload(
         raws[1],
         raws[2],
         raws[3],
-        gu_gs.as_ref().map_or(&[], |p| cast_slice(&p[..])),
+        gu_gs.map_or(&[], cast_slice),
         dn_b.as_ref().map_or(&[], |b| &b[..]),
     ];
     let total = srcs
@@ -321,6 +321,11 @@ enum ColdMoeBackend {
     Mxfp4Relu2 {
         clamp_scale: f32,
     },
+    Relu2 {
+        up: MoeWeightFormat,
+        dn: MoeWeightFormat,
+        clamp_scale: f32,
+    },
 }
 
 const fn is_lowbit_cpu_fmt(f: MoeWeightFormat) -> bool {
@@ -363,12 +368,29 @@ impl ColdMoeSpec {
     }
 
     fn backend(self) -> Result<ColdMoeBackend, EngineError> {
+        let relu2_fmt = |q: ExpertQuant| match q {
+            ExpertQuant::Nvfp4G16 => Some(MoeWeightFormat::Nvfp4G16),
+            ExpertQuant::Mxfp4G32 => Some(MoeWeightFormat::Mxfp4G32),
+            other => expert_quant_cpu_moe_fmt(other),
+        };
         match (self.gu_quant, self.dn_quant, self.activation) {
             (
                 ExpertQuant::Mxfp4G32,
                 ExpertQuant::Mxfp4G32,
                 MoeActivation::ClampedRelu2 { clamp_scale },
             ) => Ok(ColdMoeBackend::Mxfp4Relu2 { clamp_scale }),
+            (gq, dq, MoeActivation::ClampedRelu2 { clamp_scale }) => {
+                match (relu2_fmt(gq), relu2_fmt(dq)) {
+                    (Some(up), Some(dn)) => Ok(ColdMoeBackend::Relu2 {
+                        up,
+                        dn,
+                        clamp_scale,
+                    }),
+                    _ => Err(EngineError::Runtime(format!(
+                        "unsupported ReLU2 cold expert formats ({gq:?}, {dq:?})"
+                    ))),
+                }
+            }
             (
                 ExpertQuant::Nvfp4G16,
                 ExpertQuant::Nvfp4G16,
@@ -410,6 +432,9 @@ pub(crate) trait ColdExpertSource<'a> {
     }
     fn lowbit_view(&self, _eid: usize) -> Result<LowBitExpertView<'a>, EngineError> {
         Err(EngineError::Runtime("lowbit_view unsupported".into()))
+    }
+    fn relu2_view(&self, _eid: usize) -> Result<Relu2ExpertView<'a>, EngineError> {
+        Err(EngineError::Runtime("relu2_view unsupported".into()))
     }
 }
 
@@ -459,10 +484,7 @@ pub(crate) fn eval_cold_experts_m1<'a, S: ColdExpertSource<'a>>(
             gate_cap,
             up_cap,
         } => {
-            let views: Vec<_> = eids
-                .iter()
-                .map(|&e| source.lowbit_view(e))
-                .collect::<Result<_, _>>()?;
+            let views = collect_expert_views(eids, |e| source.lowbit_view(e))?;
             Ok(cpu.eval_lowbit_experts_f16(
                 gu,
                 dn,
@@ -474,10 +496,7 @@ pub(crate) fn eval_cold_experts_m1<'a, S: ColdExpertSource<'a>>(
             )?)
         }
         ColdMoeBackend::Nvfp4 { gate_cap, up_cap } => {
-            let views: Vec<_> = eids
-                .iter()
-                .map(|&e| source.nvfp4_view(e))
-                .collect::<Result<_, _>>()?;
+            let views = collect_expert_views(eids, |e| source.nvfp4_view(e))?;
             Ok(cpu.eval_nvfp4_experts_f16(
                 x_u16,
                 &views,
@@ -490,10 +509,7 @@ pub(crate) fn eval_cold_experts_m1<'a, S: ColdExpertSource<'a>>(
             )?)
         }
         ColdMoeBackend::Mxfp4Relu2 { clamp_scale } => {
-            let views: Vec<_> = eids
-                .iter()
-                .map(|&e| source.mxfp4_relu2_view(e))
-                .collect::<Result<_, _>>()?;
+            let views = collect_expert_views(eids, |e| source.mxfp4_relu2_view(e))?;
             Ok(cpu.eval_mxfp4_relu2_experts_f16(
                 x_u16,
                 &views,
@@ -504,7 +520,30 @@ pub(crate) fn eval_cold_experts_m1<'a, S: ColdExpertSource<'a>>(
                 y_u16,
             )?)
         }
+        ColdMoeBackend::Relu2 {
+            up,
+            dn,
+            clamp_scale,
+        } => {
+            let views = collect_expert_views(eids, |e| source.relu2_view(e))?;
+            Ok(cpu.eval_relu2_experts_f16(
+                up,
+                dn,
+                x_u16,
+                &views,
+                wts,
+                (spec.hidden, spec.inter, clamp_scale),
+                y_u16,
+            )?)
+        }
     }
+}
+
+fn collect_expert_views<T>(
+    eids: &[usize],
+    f: impl Fn(usize) -> Result<T, EngineError>,
+) -> Result<Vec<T>, EngineError> {
+    eids.iter().map(|&e| f(e)).collect()
 }
 
 #[expect(
@@ -576,7 +615,8 @@ pub(crate) fn eval_cold_experts_batch<'a, S: ColdExpertSource<'a>>(
         }
         ColdMoeBackend::LowBit { .. }
         | ColdMoeBackend::Nvfp4 { .. }
-        | ColdMoeBackend::Mxfp4Relu2 { .. } => {
+        | ColdMoeBackend::Mxfp4Relu2 { .. }
+        | ColdMoeBackend::Relu2 { .. } => {
             if let Some(p) = PreparedColdPrefill::build(source, spec, routes)? {
                 p.eval(cpu_engine, spec, m, x_u16, y_u16)?;
             }
@@ -601,6 +641,12 @@ pub(crate) enum PreparedColdPrefill<'a> {
         Vec<LowBitExpertGroup<'a>>,
     ),
     Mxfp4Relu2(f32, Vec<Mxfp4Relu2Group<'a>>),
+    Relu2(
+        MoeWeightFormat,
+        MoeWeightFormat,
+        f32,
+        Vec<Relu2ExpertGroup<'a>>,
+    ),
 }
 
 impl<'a> PreparedColdPrefill<'a> {
@@ -669,6 +715,22 @@ impl<'a> PreparedColdPrefill<'a> {
                     })
                 })?,
             ),
+            ColdMoeBackend::Relu2 {
+                up,
+                dn,
+                clamp_scale,
+            } => Self::Relu2(
+                up,
+                dn,
+                clamp_scale,
+                collect_cold_groups(iter, |eid, token_indices, route_weights| {
+                    Ok(Relu2ExpertGroup {
+                        expert: source.relu2_view(eid)?,
+                        token_indices,
+                        route_weights,
+                    })
+                })?,
+            ),
         };
         Ok(Some(built))
     }
@@ -720,6 +782,15 @@ impl<'a> PreparedColdPrefill<'a> {
                 spec.hidden,
                 spec.inter,
                 *cs,
+                y_u16,
+            )?),
+            Self::Relu2(up, dn, cs, g) => Ok(cpu.eval_relu2_experts_grouped_f16(
+                *up,
+                *dn,
+                x_u16,
+                m,
+                g,
+                (spec.hidden, spec.inter, *cs),
                 y_u16,
             )?),
         }
@@ -1055,17 +1126,21 @@ impl<'a> HostColdLayerSource<'a> {
     }
 
     /// Builds a [`ExpertSwapPayload::Packed`] for `eid` with optional NVFP4 global scales.
+    ///
+    /// `gu_gs_floats` is `0` when `gate_up`/`up` is not NVFP4, `1` for non-gated `ReLU^2` NVFP4,
+    /// and `2` for paired gated NVFP4.
     pub(crate) fn swap_payload(
         &self,
         eid: usize,
-        has_gu_gs: bool,
+        gu_gs_floats: usize,
         has_dn_gs: bool,
     ) -> Result<ExpertSwapPayload<'a>, EngineError> {
         let raws = self.host.view_raw_bytes(eid, self.lens)?;
-        let gu_gs = has_gu_gs.then(|| {
+        let gu_gs = (gu_gs_floats > 0).then(|| {
+            static DEF: [f32; 2] = [1.0, 1.0];
             self.gu_gs
-                .get(eid * 2..eid * 2 + 2)
-                .map_or([1.0, 1.0], |s| [s[0], s[1]])
+                .get(eid * gu_gs_floats..(eid + 1) * gu_gs_floats)
+                .unwrap_or(&DEF[..gu_gs_floats.min(2)])
         });
         let dn_gs = has_dn_gs.then(|| self.dn_gs.get(eid).copied().unwrap_or(1.0));
         Ok(ExpertSwapPayload::Packed { raws, gu_gs, dn_gs })
@@ -1110,6 +1185,20 @@ impl<'a> ColdExpertSource<'a> for HostColdLayerSource<'a> {
             gate_up_sc: gu_sc,
             down_qw: cast_slice(dn_qw),
             down_sc: dn_sc,
+        })
+    }
+
+    fn relu2_view(&self, eid: usize) -> Result<Relu2ExpertView<'a>, EngineError> {
+        let [up_qw, up_sc, dn_qw, dn_sc] = self.host.view_raw_bytes(eid, self.lens)?;
+        let up_s2 = self.gu_gs.get(eid).copied().unwrap_or(1.0);
+        let down_s2 = self.dn_gs.get(eid).copied().unwrap_or(1.0);
+        Ok(Relu2ExpertView {
+            up_qw: cast_slice(up_qw),
+            up_sc,
+            up_s2,
+            down_qw: cast_slice(dn_qw),
+            down_sc: dn_sc,
+            down_s2,
         })
     }
 }
@@ -1249,7 +1338,8 @@ mod tests {
         let mut stage = [0u8; 32];
         let gu_gs = [1.5f32, -2.25f32];
         let dn_gs = 0.75f32;
-        let layout = stage_expert_swap_payload(&mut stage, raws, Some(gu_gs), Some(dn_gs)).unwrap();
+        let layout =
+            stage_expert_swap_payload(&mut stage, raws, Some(&gu_gs[..]), Some(dn_gs)).unwrap();
         assert_eq!(
             layout,
             SwapStageLayout {
@@ -1272,7 +1362,7 @@ mod tests {
         let raws = [&[0u8; 4][..], &[0u8; 4][..], &[0u8; 4][..], &[0u8; 4][..]];
         let mut stage = [0u8; 20];
         // 16 + 8 = 24 > 20
-        assert!(stage_expert_swap_payload(&mut stage, raws, Some([1.0, 2.0]), None).is_err());
+        assert!(stage_expert_swap_payload(&mut stage, raws, Some(&[1.0, 2.0][..]), None).is_err());
     }
 
     #[test]
@@ -1574,5 +1664,68 @@ mod tests {
         eval_cold_experts_m1(&engine, &nv_src, nv_spec, &[0], &[1.0], &x, &mut y_nv).unwrap();
         assert!(y_nv.iter().all(|&b| f16_bits_to_f32(b).is_finite()));
         assert!(y_nv.iter().any(|&b| f16_bits_to_f32(b).abs() > 1e-4));
+    }
+
+    #[test]
+    fn stage_wave_bytes_nvfp4_relu2_1float_stride_stages_last_expert_without_oob() {
+        let lens =
+            ExpertByteLens::compute_non_gated(ExpertQuant::Nvfp4G16, ExpertQuant::Nvfp4G16, 64, 64);
+        let num_experts = 4usize;
+        let host = HostLayerColdExperts::from_heap(
+            vec![0x11u32; num_experts * lens.gu_qw_u32()],
+            Vec::new(),
+            vec![0x22u8; num_experts * lens.gu_sc],
+            vec![0x33u32; num_experts * lens.dn_qw_u32()],
+            Vec::new(),
+            vec![0x44u8; num_experts * lens.dn_sc],
+        );
+        let gu_gs = [1.25f32, 2.5, 3.75, 4.5];
+        let dn_gs = [0.5f32, 0.75, 1.0, 1.25];
+        let pb = lens.as_bytes_array();
+        let gu_gs_b =
+            crate::moe::MoeActivation::ClampedRelu2 { clamp_scale: 0.0 }.nvfp4_gu_gs_bytes();
+        assert_eq!(gu_gs_b, 4);
+        let eb = [pb[0], pb[1], gu_gs_b, pb[2], 4, pb[3]];
+        let bank_exp = 2usize;
+        let stride: usize = eb.iter().sum();
+        let mut stage = vec![0u8; 2 * bank_exp * stride];
+        let wave = [
+            crate::moe::plan::WaveExpertPlan {
+                expert_id: 1,
+                wave_slot: 0,
+                token_indices: Vec::new(),
+                route_weights: Vec::new(),
+            },
+            crate::moe::plan::WaveExpertPlan {
+                expert_id: num_experts - 1,
+                wave_slot: 1,
+                token_indices: Vec::new(),
+                route_weights: Vec::new(),
+            },
+        ];
+        let offs = super::super::waves::stage_wave_bytes(
+            &mut stage,
+            &host,
+            lens,
+            (&gu_gs, &dn_gs),
+            &wave,
+            (bank_exp, eb, 0),
+        )
+        .unwrap();
+        assert_eq!(&stage[offs[2]..offs[2] + 4], &gu_gs[1].to_le_bytes());
+        assert_eq!(&stage[offs[2] + 4..offs[2] + 8], &gu_gs[3].to_le_bytes());
+        assert_eq!(&stage[offs[4]..offs[4] + 4], &dn_gs[1].to_le_bytes());
+        assert_eq!(&stage[offs[4] + 4..offs[4] + 8], &dn_gs[3].to_le_bytes());
+        // Verify swap_payload uses explicit stride even when dn_gs is empty (mixed NVFP4-up + non-NVFP4-down).
+        let src = super::HostColdLayerSource::new(&host, lens, &gu_gs, &[]);
+        let payload = src.swap_payload(num_experts - 1, 1, false).unwrap();
+        assert!(matches!(
+            payload,
+            super::ExpertSwapPayload::Packed {
+                gu_gs: Some(&[4.5]),
+                dn_gs: None,
+                ..
+            }
+        ));
     }
 }

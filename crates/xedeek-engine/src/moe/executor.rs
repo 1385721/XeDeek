@@ -201,11 +201,12 @@ impl MoeExecutor {
             if need_split_waves {
                 let cold_e = cfg.num_experts.saturating_sub(cfg.hot_cap);
                 let cap = MAX_PCIE_MISSES.min(cold_e.next_multiple_of(2)).max(2);
+                let gu_gs_b = cfg.nvfp4_gu_gs_bytes();
                 let sw = SplitWaveStaging::alloc(
                     ctx,
                     &ev_pool,
                     cfg.expert_lens(),
-                    (cfg.gu_quant, cfg.dn_quant),
+                    (cfg.gu_quant, cfg.dn_quant, gu_gs_b),
                     cap,
                     cfg.max_chunk_m,
                 )?;
@@ -348,7 +349,7 @@ impl MoeExecutor {
         let lens: Vec<ExpertByteLens> = quants
             .iter()
             .map(|&(gq, dq)| {
-                let l = ExpertByteLens::compute(gq, dq, self.cfg.hidden, self.cfg.inter);
+                let l = self.cfg.lens_for(gq, dq);
                 max_l.gu_qw = max_l.gu_qw.max(l.gu_qw);
                 max_l.gu_sc = max_l.gu_sc.max(l.gu_sc);
                 max_l.dn_qw = max_l.dn_qw.max(l.dn_qw);
@@ -558,13 +559,13 @@ impl MoeExecutor {
             gpu.zero(s.io.moe_out, s.m * h * 2)?;
         } else {
             let (gq, dq) = s.quants;
-            let lens = ExpertByteLens::compute(gq, dq, h, inter);
+            let lens = self.cfg.lens_for(gq, dq);
             let spec = ColdMoeSpec {
                 gu_quant: gq,
                 dn_quant: dq,
                 hidden: h,
                 inter,
-                ..Default::default()
+                activation: self.cfg.activation,
             };
             run_cold_work(
                 (&self.cpu_engine, &self.h_x_norm, &mut self.h_y_cpu),
@@ -1448,7 +1449,7 @@ impl MoeExecutor {
         let (moe_idx, eid) = (dec.layer_idx as usize, dec.promote_expert as usize);
         let hot_slots = self.layer_hot_cap(moe_idx);
         let (gq, dq) = self.layer_quants(moe_idx);
-        let nvfp4 = (gq == ExpertQuant::Nvfp4G16, dq == ExpertQuant::Nvfp4G16);
+        let nvfp4 = self.cfg.swap_nvfp4_flags(gq, dq);
         let layer_lens = self.layer_lens(moe_idx);
         let bank = self
             .cold_layers
@@ -1846,10 +1847,11 @@ impl MoeExecutor {
         let layer_lens = self.layer_lens(s.layer);
         let layer_spec = self.layer_cold_spec(s.layer);
         let pk_ref = self.packed()?;
+        let gu_gs_b = layer_spec.activation.nvfp4_gu_gs_bytes();
         let wave_cfg = WavePlanConfig::chunk(
             layer_lens.total_bytes(),
             pk_ref.pcie_miss_cap,
-            packed_can_stream(pk_ref, &s.io.pcie_dsts, layer_lens),
+            packed_can_stream(pk_ref, &s.io.pcie_dsts, layer_lens, gu_gs_b),
             read_prefill_gpu_min_toks_env(),
             (usize::MAX, PREFILL_META_MAX_GROUPS, PREFILL_CHUNK_M),
         );

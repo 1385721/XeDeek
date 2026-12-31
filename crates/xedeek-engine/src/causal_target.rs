@@ -174,7 +174,7 @@ impl DevSlice {
             .ok_or_else(|| L0Error::InvalidArgument("DevSlice::checked_addr mismatch".into()))
     }
 
-    fn checked_slab_offset(self, arena: &DeviceArena, len: usize) -> L0Result<usize> {
+    pub(crate) fn checked_slab_offset(self, arena: &DeviceArena, len: usize) -> L0Result<usize> {
         let id = self.require_arena_id()?;
         let end = self
             .inner_off
@@ -1484,6 +1484,22 @@ impl ExpertByteLens {
             gu_sc: up_quant.scale_bytes(inter, hidden),
             dn_qw: dn_quant.qweight_u32_count(hidden, inter) * 4,
             dn_sc: dn_quant.scale_bytes(hidden, inter),
+        }
+    }
+
+    /// Dispatches [`Self::compute`] (gated `2 * inter`) vs [`Self::compute_non_gated`] (`inter`).
+    #[must_use]
+    pub(crate) fn compute_with_gated(
+        gu_quant: ExpertQuant,
+        dn_quant: ExpertQuant,
+        hidden: usize,
+        inter: usize,
+        gated: bool,
+    ) -> Self {
+        if gated {
+            Self::compute(gu_quant, dn_quant, hidden, inter)
+        } else {
+            Self::compute_non_gated(gu_quant, dn_quant, hidden, inter)
         }
     }
 
