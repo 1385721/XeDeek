@@ -17,11 +17,10 @@ use xedeek_gpu::{
 };
 use xedeek_runtime::api::{
     GenMetrics, GenerateRequest, MultimodalEmbedding, MultimodalSpanKey, PromptCachePlan,
-    ResponseFormatMode, TokenBatch,
+    TokenBatch,
 };
 use xedeek_runtime::sampler::{
-    compute_token_logprob, SamplingParams, StructuredOutputFactory, StructuredOutputMask,
-    TokenLogprob, TokenSampler,
+    compute_token_logprob, SamplingParams, StructuredOutputMask, TokenLogprob, TokenSampler,
 };
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
@@ -965,6 +964,10 @@ pub enum CustomSpecRunOutcome {
 pub trait CustomSpecRunner<T>: Send + 'static {
     /// Device VRAM consumed by the speculative drafter.
     fn vram_bytes(&self) -> u64;
+    /// Returns `true` when this runner supports GPU-masked structured output + Jump-Forward.
+    fn supports_structured_output(&self) -> bool {
+        false
+    }
     /// Runs interruptible speculative generation on Slot `0`.
     fn run_interruptible(
         &mut self,
@@ -974,6 +977,23 @@ pub trait CustomSpecRunner<T>: Send + 'static {
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
         should_yield: &mut dyn FnMut() -> bool,
     ) -> Result<CustomSpecRunOutcome, EngineError>;
+    /// Runs interruptible speculative generation with an optional [`StructuredOutputMask`].
+    fn run_interruptible_constrained(
+        &mut self,
+        target: &mut T,
+        req: &GenerateRequest,
+        max_gen: usize,
+        mask: Option<StructuredOutputMask>,
+        on_batch: &mut dyn FnMut(&[i32]) -> bool,
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<CustomSpecRunOutcome, EngineError> {
+        if mask.is_none() {
+            return self.run_interruptible(target, req, max_gen, on_batch, should_yield);
+        }
+        Err(EngineError::Runtime(
+            "constrained speculative decoding not supported by this runner".into(),
+        ))
+    }
 }
 
 /// Hardware-backed causal language model target managed by `ManagedCausalEngine`.
@@ -1070,6 +1090,10 @@ pub trait CausalTarget: Send + 'static {
     fn has_custom_speculative(&self) -> bool {
         false
     }
+    /// Returns `true` when target's custom speculative drafter supports [`StructuredOutputMask`].
+    fn supports_constrained_custom_speculative(&self) -> bool {
+        false
+    }
     /// Runs target-owned speculative generation when [`Self::has_custom_speculative`] is `true`.
     fn generate_custom_speculative(
         &mut self,
@@ -1077,6 +1101,19 @@ pub trait CausalTarget: Send + 'static {
         _max_gen: usize,
         _on_batch: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<Option<CustomSpecOutput>, EngineError> {
+        Ok(None)
+    }
+    /// Runs target-owned speculative generation with an optional [`StructuredOutputMask`].
+    fn generate_custom_speculative_constrained(
+        &mut self,
+        req: &GenerateRequest,
+        max_gen: usize,
+        mask: Option<StructuredOutputMask>,
+        on_batch: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<Option<CustomSpecOutput>, EngineError> {
+        if mask.is_none() {
+            return self.generate_custom_speculative(req, max_gen, on_batch);
+        }
         Ok(None)
     }
 
@@ -1145,6 +1182,23 @@ pub trait CausalTarget: Send + 'static {
                 "multi-slot prefill_chunk_slot not supported".into(),
             ))
         }
+    }
+
+    /// Prefills `chunk_ids` into `slot` starting at `pos_start`, skipping `lm_head` on interior
+    /// tokens and computing GPU-masked Top-64 logits only on the final token (`chunk_ids.last()`).
+    ///
+    /// Returns `Ok(true)` when executed via GPU Top-64, or `Ok(false)` to fall back to
+    /// `prefill_chunk_slot(..., true, true)` + CPU masking.
+    fn prefill_chunk_slot_masked_topk64(
+        &mut self,
+        _slot: usize,
+        _chunk_ids: &[i32],
+        _pos_start: usize,
+        _prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        _out_topk_vals: &mut [f32],
+        _out_topk_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        Ok(false)
     }
 
     /// Attaches per-slot multimodal embeddings and M-RoPE geometry for `slot`.
@@ -1435,73 +1489,9 @@ pub fn requires_full_logits(sampling: &SamplingParams) -> bool {
     sampling.logprobs.is_some() || !sampling.logit_bias.is_empty()
 }
 
-/// Per-engine cache holding vocabulary byte pieces and a lazily built [`StructuredOutputFactory`]
-/// keyed by `eos_id` so `json_object` and `json_schema` requests avoid rebuilding the `TokTrie`.
-#[derive(Default)]
-pub(crate) struct StructuredOutputCache {
-    vocab_pieces: Option<Arc<Vec<Vec<u8>>>>,
-    cached_factory: Option<(Option<u32>, Arc<StructuredOutputFactory>)>,
-}
-
-impl StructuredOutputCache {
-    #[must_use]
-    pub(crate) const fn new() -> Self {
-        Self {
-            vocab_pieces: None,
-            cached_factory: None,
-        }
-    }
-
-    pub(crate) fn set_vocab_pieces(&mut self, vocab: Arc<Vec<Vec<u8>>>) {
-        self.vocab_pieces = Some(vocab);
-        self.cached_factory = None;
-    }
-
-    pub(crate) fn create_mask(
-        &mut self,
-        mode: &ResponseFormatMode,
-        eos_id: i32,
-    ) -> Result<Option<StructuredOutputMask>, EngineError> {
-        if !mode.is_constrained() {
-            return Ok(None);
-        }
-        let Some(ref vocab) = self.vocab_pieces else {
-            return Ok(None);
-        };
-        let eos = u32::try_from(eos_id).ok();
-        let needs_rebuild =
-            !matches!(self.cached_factory, Some((cached_eos, _)) if cached_eos == eos);
-        if needs_rebuild {
-            let factory = StructuredOutputFactory::new(vocab.as_slice(), eos)
-                .map_err(|err| EngineError::InvalidInput(err.to_string()))?;
-            self.cached_factory = Some((eos, Arc::new(factory)));
-        }
-        let (_, ref factory) = self.cached_factory.as_ref().ok_or_else(|| {
-            EngineError::Runtime("structured output factory missing after init".into())
-        })?;
-        factory
-            .create_mask(mode)
-            .map_err(|err| EngineError::InvalidInput(err.to_string()))
-    }
-}
-
-/// Samples a token from GPU-masked Top-64 candidates, falling back safely to the first allowed
-/// mask token or `eos_id` when all Top-64 candidate IDs are `-1` (`popcount == 0` / NaN).
-pub(crate) fn sample_masked_topk_with_fallback(
-    sampler: &mut TokenSampler,
-    mask: Option<&StructuredOutputMask>,
-    eos_id: i32,
-    topk_vals: &[f32],
-    topk_ids: &[i32],
-    recent_tokens: &[i32],
-) -> i32 {
-    if topk_ids.iter().any(|&id| id >= 0) {
-        sampler.sample_from_topk(topk_vals, topk_ids, recent_tokens)
-    } else {
-        mask.and_then(StructuredOutputMask::first_allowed_token)
-            .map_or_else(|| eos_id.max(0), |id| id as i32)
-    }
-}
+pub(crate) use crate::constrained_sampler::{
+    sample_masked_topk_with_fallback, StructuredOutputCache,
+};
 
 /// Stateful per-request CPU sampler combining optional `llguidance`-backed `json_object` /
 /// `json_schema` / Lark grammar masking, [`TokenSampler`], and numerically stable [`TokenLogprob`]
@@ -1626,6 +1616,12 @@ impl ConstrainedSampler {
         self.mask
             .as_ref()
             .is_some_and(StructuredOutputMask::is_complete)
+    }
+
+    /// Flushes any pending grammar advance and returns mutable access to the mask plus `eos_id`.
+    pub(crate) fn flush_mask_mut(&mut self) -> (Option<&mut StructuredOutputMask>, i32) {
+        self.flush_pending();
+        (self.mask.as_mut(), self.eos_id)
     }
 
     /// Builds a [`TokenBatch`] carrying a single sampled token and its optional [`TokenLogprob`].
