@@ -30,6 +30,9 @@ use crate::telemetry::op_profiler::{
 };
 use crate::EngineError;
 
+/// Top-K candidates returned per verified token by GPU verify paths (`LmHeadDevice`).
+pub const LM_VERIFY_TOPK: usize = 64;
+
 /// Maximum batch size for speculative verification (`M=1..=8`).
 pub const MAX_VERIFY_M: usize = 8;
 
@@ -1162,10 +1165,12 @@ pub trait CausalTarget: Send + 'static {
         }
     }
 
-    /// Runs a calibrated per-op GPU hardware timestamp waterfall across warm `M=1` decode steps.
+    /// Runs a calibrated per-op GPU hardware timestamp waterfall across warm `M=1` decode
+    /// (`batch_m == 1`) or `M=2..=8` speculative verify (`batch_m > 1`) steps.
     fn profile_decode_ops(
         &mut self,
         _prompt_ids: &[i32],
+        _batch_m: usize,
         _warmup_steps: usize,
         _measure_steps: usize,
         _measured_d2d_bw_gb_s: f64,
@@ -1289,38 +1294,111 @@ pub trait CausalTarget: Send + 'static {
 }
 
 /// Generic per-op GPU timestamp profiling driver shared by all [`CausalTarget`] runners.
-pub(crate) fn profile_causal_target_ops<T: CausalTarget>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "profiling driver parameters shared across M=1 decode and M=2..=8 verify"
+)]
+pub(crate) fn profile_causal_target_ops_with<T: CausalTarget, C>(
     target: &mut T,
+    ctx: &mut C,
     prompt_ids: &[i32],
+    batch_m: usize,
     warmup_steps: usize,
     measure_steps: usize,
     measured_d2d_bw_gb_s: f64,
     runtime_of: impl Fn(&mut T) -> &mut L0Runtime + Copy,
     compute_bytes: impl FnOnce(&T, usize) -> [u64; NUM_OP_CLASSES],
+    mut run_verify: impl FnMut(
+        &mut T,
+        &mut C,
+        &[i32],
+        usize,
+        &mut [f32],
+        &mut [i32],
+    ) -> Result<(), EngineError>,
+    mut commit_verify: impl FnMut(&mut T, &mut C, usize) -> Result<(), EngineError>,
 ) -> Result<OpProfileReport, EngineError> {
     if prompt_ids.is_empty() {
         return Err(EngineError::InvalidInput(
             "profile_decode_ops requires non-empty prompt_ids".into(),
         ));
     }
+    if !(1..=MAX_VERIFY_M).contains(&batch_m) {
+        return Err(EngineError::InvalidInput(format!(
+            "profile_decode_ops requires batch_m in 1..={MAX_VERIFY_M}, got {batch_m}"
+        )));
+    }
     target.reset_state()?;
     let (first_tok, _) = target.prefill(prompt_ids, 0, true, false)?;
     let s = measure_steps.max(1);
     let mut state = (first_tok, prompt_ids.len());
+    let mut topk_vals = vec![0.0f32; batch_m * LM_VERIFY_TOPK];
+    let mut topk_ids = vec![0i32; batch_m * LM_VERIFY_TOPK];
+    let mut batch_toks = [0i32; MAX_VERIFY_M];
     run_op_profile_loop(
         target,
         &mut state,
-        [warmup_steps, s, prompt_ids.len()],
+        [batch_m, warmup_steps, s, prompt_ids.len()],
         measured_d2d_bw_gb_s,
         runtime_of,
-        |t, &(_, pos)| compute_bytes(t, pos + s / 2),
+        |t, &(_, pos)| compute_bytes(t, pos + (s * batch_m) / 2),
         |t, (tok, pos), out| {
+            if batch_m == 1 {
+                let t0 = std::time::Instant::now();
+                let (next, _) = t.decode_one(*tok, *pos, false)?;
+                record_sample(runtime_of(t), t0, out)?;
+                (*tok, *pos) = (next, *pos + 1);
+                return Ok(());
+            }
+            batch_toks[0] = *tok;
+            for (j, slot) in batch_toks[1..batch_m].iter_mut().enumerate() {
+                *slot = prompt_ids[(*pos + j + 1) % prompt_ids.len()];
+            }
             let t0 = std::time::Instant::now();
-            let (next, _) = t.decode_one(*tok, *pos, false)?;
+            run_verify(
+                t,
+                ctx,
+                &batch_toks[..batch_m],
+                *pos,
+                &mut topk_vals,
+                &mut topk_ids,
+            )?;
             record_sample(runtime_of(t), t0, out)?;
-            (*tok, *pos) = (next, *pos + 1);
+            commit_verify(t, ctx, batch_m)?;
+            let next = topk_ids[(batch_m - 1) * crate::lm_head::LM_VERIFY_TOPK];
+            (*tok, *pos) = (next, *pos + batch_m);
             Ok(())
         },
+    )
+}
+
+/// Default [`CausalTarget`] per-op GPU timestamp profiling driver using `decode_one` / `verify_batch_topk64`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "profiling driver parameters shared across M=1 decode and M=2..=8 verify"
+)]
+pub(crate) fn profile_causal_target_ops<T: CausalTarget>(
+    target: &mut T,
+    prompt_ids: &[i32],
+    batch_m: usize,
+    warmup_steps: usize,
+    measure_steps: usize,
+    measured_d2d_bw_gb_s: f64,
+    runtime_of: impl Fn(&mut T) -> &mut L0Runtime + Copy,
+    compute_bytes: impl FnOnce(&T, usize) -> [u64; NUM_OP_CLASSES],
+) -> Result<OpProfileReport, EngineError> {
+    profile_causal_target_ops_with(
+        target,
+        &mut (),
+        prompt_ids,
+        batch_m,
+        warmup_steps,
+        measure_steps,
+        measured_d2d_bw_gb_s,
+        runtime_of,
+        compute_bytes,
+        |t, (), b, p, v, i| t.verify_batch_topk64(b, p, &[], false, v, i).map(|_| ()),
+        |t, (), m| t.commit_verify(m),
     )
 }
 
