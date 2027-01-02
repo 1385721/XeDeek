@@ -441,10 +441,10 @@ fn parse_responses_reasoning(
     match trim_ws(effort).to_ascii_lowercase().as_str() {
         "none" => Ok((false, None)),
         "minimal" => Ok((true, Some(128))),
-        "xhigh" => Ok((true, Some(8192))),
+        "xhigh" => Ok((true, None)),
         other => {
             let tier = ReasoningEffort::parse(other)?;
-            Ok((true, Some(tier.default_thinking_budget())))
+            Ok((true, tier.default_thinking_budget()))
         }
     }
 }

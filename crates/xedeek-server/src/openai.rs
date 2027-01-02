@@ -112,29 +112,33 @@ pub enum ReasoningEffort {
     Medium,
     /// Deep reasoning budget (`4096` tokens).
     High,
+    /// Unbounded reasoning budget; the model closes `<think>` itself.
+    Xhigh,
 }
 
 impl ReasoningEffort {
-    /// Parses `"low"`, `"medium"`, or `"high"` (case-insensitive, trimmed).
+    /// Parses `"low"`, `"medium"`, `"high"`, or `"xhigh"` (case-insensitive, trimmed).
     pub fn parse(raw: &str) -> Result<Self, RequestValidationError> {
         match trim_ws(raw).to_ascii_lowercase().as_str() {
             "low" => Ok(Self::Low),
             "medium" => Ok(Self::Medium),
             "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::Xhigh),
             other => Err(RequestValidationError::new(
                 "invalid_reasoning_effort",
-                format!("Invalid `reasoning_effort` `{other}`: expected \"low\", \"medium\", or \"high\""),
+                format!("Invalid `reasoning_effort` `{other}`: expected \"low\", \"medium\", \"high\", or \"xhigh\""),
             )),
         }
     }
 
-    /// Default thinking token budget for this effort tier.
+    /// Default thinking token budget for this effort tier (`None` = no forced cutoff).
     #[must_use]
-    pub const fn default_thinking_budget(self) -> usize {
+    pub const fn default_thinking_budget(self) -> Option<usize> {
         match self {
-            Self::Low => 256,
-            Self::Medium => 1024,
-            Self::High => 4096,
+            Self::Low => Some(256),
+            Self::Medium => Some(1024),
+            Self::High => Some(4096),
+            Self::Xhigh => None,
         }
     }
 }
@@ -310,7 +314,7 @@ pub struct ChatCompletionRequest {
     /// Optional explicit maximum thinking tokens before forcing the closing think tag.
     #[serde(default)]
     pub thinking_budget: Option<i64>,
-    /// Optional reasoning effort (`"low"`, `"medium"`, `"high"`) mapped to a default thinking budget.
+    /// Optional reasoning effort (`"low"`, `"medium"`, `"high"`, `"xhigh"`) mapped to a default thinking budget.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     /// Optional OpenAI v2 alias for `max_tokens`.
@@ -586,7 +590,7 @@ impl ValidatedChatRequest {
         let enable_thinking = dto
             .chat_template_kwargs
             .and_then(|k| k.enable_thinking)
-            .unwrap_or(thinking_budget.is_some());
+            .unwrap_or(thinking_budget.is_some() || dto.reasoning_effort.is_some());
         let common = ValidatedCommonParams::parse(
             body,
             dto.common,
@@ -713,12 +717,11 @@ fn validate_thinking_budget(
     thinking_budget: Option<i64>,
     reasoning_effort: Option<&str>,
 ) -> Result<Option<usize>, RequestValidationError> {
-    let effort_budget = reasoning_effort
+    let effort = reasoning_effort
         .map(ReasoningEffort::parse)
-        .transpose()?
-        .map(ReasoningEffort::default_thinking_budget);
+        .transpose()?;
     let Some(raw) = thinking_budget else {
-        return Ok(effort_budget);
+        return Ok(effort.and_then(ReasoningEffort::default_thinking_budget));
     };
     if raw <= 0 {
         return Err(RequestValidationError::new(
@@ -1374,6 +1377,13 @@ mod tests {
         let parsed_override =
             ValidatedChatRequest::parse(override_budget.as_bytes()).expect("override budget");
         assert_eq!(parsed_override.thinking_budget, Some(64));
+
+        let xhigh = chat_with(r#""reasoning_effort":"xhigh""#);
+        let parsed_xhigh =
+            ValidatedChatRequest::parse(xhigh.as_bytes()).expect("xhigh effort");
+        assert_eq!(parsed_xhigh.thinking_budget, None);
+        assert!(parsed_xhigh.enable_thinking);
+        assert_eq!(parsed_xhigh.common.body["reasoning_effort"], "xhigh");
 
         chat_code(&chat_with(r#""min_p":-0.1"#), "invalid_sampling_params");
         chat_code(&chat_with(r#""min_p":1.2"#), "invalid_sampling_params");

@@ -909,7 +909,9 @@ pub(super) fn load_dhc_parts(
                 let spec = RoutedExpertPassSpec {
                     spill_dir: cold_spill,
                     indirect_ctx: indirect.then_some(lc.ctx),
-                    retain_cold_when_full: true,
+                    // Only retain a host cold bank when hot_cap < num_experts (Hybrid spill).
+                    // With all experts resident in VRAM, a full host copy would be unused.
+                    retain_cold_when_full: false,
                     mone: mone_layer.map(|ml| (ml, novices.as_deref())),
                     ..RoutedExpertPassSpec::new(
                         num_e,
