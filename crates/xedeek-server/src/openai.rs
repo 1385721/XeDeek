@@ -717,9 +717,7 @@ fn validate_thinking_budget(
     thinking_budget: Option<i64>,
     reasoning_effort: Option<&str>,
 ) -> Result<Option<usize>, RequestValidationError> {
-    let effort = reasoning_effort
-        .map(ReasoningEffort::parse)
-        .transpose()?;
+    let effort = reasoning_effort.map(ReasoningEffort::parse).transpose()?;
     let Some(raw) = thinking_budget else {
         return Ok(effort.and_then(ReasoningEffort::default_thinking_budget));
     };
@@ -1379,8 +1377,7 @@ mod tests {
         assert_eq!(parsed_override.thinking_budget, Some(64));
 
         let xhigh = chat_with(r#""reasoning_effort":"xhigh""#);
-        let parsed_xhigh =
-            ValidatedChatRequest::parse(xhigh.as_bytes()).expect("xhigh effort");
+        let parsed_xhigh = ValidatedChatRequest::parse(xhigh.as_bytes()).expect("xhigh effort");
         assert_eq!(parsed_xhigh.thinking_budget, None);
         assert!(parsed_xhigh.enable_thinking);
         assert_eq!(parsed_xhigh.common.body["reasoning_effort"], "xhigh");
